@@ -16,13 +16,22 @@ concurrency:
 
 jobs:
   verify:
-    name: verify
+    name: ${{ matrix.check_name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - postgres: "18.4"
+            check_name: verify
+          - postgres: "16.15"
+            check_name: verify (PostgreSQL 16)
+
     services:
       postgres:
-        image: postgres:18.4
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: ci-admin-not-secret
         ports:
