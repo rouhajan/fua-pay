@@ -216,8 +216,13 @@ jobs:
         env:
           FUA_PAY_DATABASE_TESTS_ALLOWED: "1"
           ConnectionStrings__FuaPay: "Host=127.0.0.1;Port=5432;Database=fuapay_test_ci;Username=fuapay_deployer;Password=ci-deployer-not-secret;Pooling=false"
+          Receipts__RegularFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          Receipts__BoldFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
         run: |
           set -euo pipefail
+
+          test -f "$Receipts__RegularFontPath" && test -r "$Receipts__RegularFontPath" || { echo "Regular PDF test font missing or unreadable" >&2; exit 1; }
+          test -f "$Receipts__BoldFontPath" && test -r "$Receipts__BoldFontPath" || { echo "Bold PDF test font missing or unreadable" >&2; exit 1; }
 
           dotnet test \
             tests/FuaPay.DatabaseTests/FuaPay.DatabaseTests.csproj \
