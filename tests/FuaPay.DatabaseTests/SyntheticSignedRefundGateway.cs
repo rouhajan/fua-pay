@@ -151,8 +151,12 @@ internal sealed class SyntheticSignedRefundGateway : IDisposable
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
                 {
-                    payId, dttm, resultCode = code, resultMessage = message,
-                    paymentStatus = status, signature
+                    payId,
+                    dttm,
+                    resultCode = code,
+                    resultMessage = message,
+                    paymentStatus = status,
+                    signature
                 }), Encoding.UTF8, "application/json")
             };
         }
