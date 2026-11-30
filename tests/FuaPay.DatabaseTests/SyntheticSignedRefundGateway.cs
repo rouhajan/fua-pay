@@ -22,7 +22,8 @@ internal sealed class SyntheticSignedRefundGateway : IDisposable
     private readonly Bank _bank;
 
     internal SyntheticSignedRefundGateway(string payId, long? amount, DateTimeOffset now,
-        Action? afterRefund = null, bool invalidRefundSignature = false)
+        Action? afterRefund = null, bool invalidRefundSignature = false,
+        Func<CancellationToken, Task>? beforeRefundResponse = null)
     {
         Directory.CreateDirectory(_directory);
         var merchantPath = Path.Combine(_directory, "merchant.pem");
@@ -34,7 +35,7 @@ internal sealed class SyntheticSignedRefundGateway : IDisposable
             merchantPath, gatewayPath, new Uri("https://shop.example.test/return"),
             900, TimeSpan.FromSeconds(10));
         _signature = new CsobGatewaySignature(configuration);
-        _bank = new Bank(payId, amount, _merchantKey, _gatewayKey, afterRefund, invalidRefundSignature);
+        _bank = new Bank(payId, amount, _merchantKey, _gatewayKey, afterRefund, invalidRefundSignature, beforeRefundResponse);
         _http = new HttpClient(_bank) { BaseAddress = configuration.ApiBaseUri };
         Client = new CsobGatewayClient(_http, configuration, new CsobGatewayAvailability(true),
             _signature, new FixedClock(now));
@@ -60,7 +61,7 @@ internal sealed class SyntheticSignedRefundGateway : IDisposable
     }
 
     private sealed class Bank(string payId, long? amount, RSA merchantKey, RSA gatewayKey,
-        Action? afterRefund, bool invalidRefundSignature) : HttpMessageHandler
+        Action? afterRefund, bool invalidRefundSignature, Func<CancellationToken, Task>? beforeRefundResponse) : HttpMessageHandler
     {
         internal int ReverseCalls { get; private set; }
         internal int RefundCalls { get; private set; }
@@ -142,6 +143,11 @@ internal sealed class SyntheticSignedRefundGateway : IDisposable
                 if (invalidRefundSignature)
                 {
                     signature = Convert.ToBase64String(new byte[256]);
+                }
+
+                if (beforeRefundResponse is not null)
+                {
+                    await beforeRefundResponse(cancellationToken);
                 }
 
                 afterRefund?.Invoke();
