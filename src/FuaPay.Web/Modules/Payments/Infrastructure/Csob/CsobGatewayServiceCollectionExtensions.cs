@@ -76,6 +76,7 @@ public static class CsobGatewayServiceCollectionExtensions
         services.AddScoped<ICsobExpiryCorrectionGuard>(
             provider => provider.GetRequiredService<
                 EfCsobPaymentRecoveryRepository>());
+        services.AddScoped<ICsobRefundEvidenceStore, EfCsobRefundEvidenceStore>();
         services.AddScoped<EfCsobPaidEvidenceStore>();
         services.AddScoped<ICsobPaidEvidenceStore>(provider => provider.GetRequiredService<EfCsobPaidEvidenceStore>());
         services.AddScoped<ICsobPaymentMutationFence, EfCsobPaymentMutationFence>();

@@ -1851,6 +1851,75 @@ namespace FuaPay.Web.BuildingBlocks.Persistence.Migrations
                         .HasColumnType("character varying(160)")
                         .HasColumnName("provider_reference");
 
+                    b.Property<Guid?>("RefundEvidenceAdministratorUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("refund_evidence_administrator_user_id");
+
+                    b.Property<long?>("RefundEvidenceAmountMinorUnits")
+                        .HasColumnType("bigint")
+                        .HasColumnName("refund_evidence_amount_minor_units");
+
+                    b.Property<string>("RefundEvidenceGatewayIdentity")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("refund_evidence_gateway_identity");
+
+                    b.Property<string>("RefundEvidenceGatewayKeyFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("refund_evidence_gateway_key_fingerprint");
+
+                    b.Property<bool?>("RefundEvidenceIsPartial")
+                        .HasColumnType("boolean")
+                        .HasColumnName("refund_evidence_is_partial");
+
+                    b.Property<Guid?>("RefundEvidenceOriginalPaymentId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("refund_evidence_original_payment_id");
+
+                    b.Property<int?>("RefundEvidencePaymentStatus")
+                        .HasColumnType("integer")
+                        .HasColumnName("refund_evidence_payment_status");
+
+                    b.Property<string>("RefundEvidenceProviderReference")
+                        .HasMaxLength(15)
+                        .HasColumnType("character varying(15)")
+                        .HasColumnName("refund_evidence_provider_reference");
+
+                    b.Property<string>("RefundEvidenceRequestDttm")
+                        .HasMaxLength(14)
+                        .HasColumnType("character varying(14)")
+                        .HasColumnName("refund_evidence_request_dttm");
+
+                    b.Property<Guid?>("RefundEvidenceRequestId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("refund_evidence_request_id");
+
+                    b.Property<DateTimeOffset?>("RefundEvidenceRequestStartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("refund_evidence_request_started_at");
+
+                    b.Property<string>("RefundEvidenceResponseDttm")
+                        .HasMaxLength(14)
+                        .HasColumnType("character varying(14)")
+                        .HasColumnName("refund_evidence_response_dttm");
+
+                    b.Property<DateTimeOffset?>("RefundEvidenceResponseReceivedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("refund_evidence_response_received_at");
+
+                    b.Property<int?>("RefundEvidenceResultCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("refund_evidence_result_code");
+
+                    b.Property<DateTimeOffset?>("RefundEvidenceVerifiedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("refund_evidence_verified_at");
+
+                    b.Property<short?>("RefundEvidenceVersion")
+                        .HasColumnType("smallint")
+                        .HasColumnName("refund_evidence_version");
+
                     b.Property<Guid>("SettlementReturnId")
                         .HasColumnType("uuid")
                         .HasColumnName("settlement_return_id");
@@ -1885,6 +1954,8 @@ namespace FuaPay.Web.BuildingBlocks.Persistence.Migrations
 
                     b.ToTable("settlement_return_provider_attempts", "payments", t =>
                         {
+                            t.HasCheckConstraint("ck_payments_return_attempts_refund_evidence", "num_nonnulls(refund_evidence_version, refund_evidence_request_id, refund_evidence_original_payment_id, refund_evidence_administrator_user_id, refund_evidence_amount_minor_units, refund_evidence_is_partial, refund_evidence_provider_reference, refund_evidence_result_code, refund_evidence_payment_status, refund_evidence_request_dttm, refund_evidence_response_dttm, refund_evidence_request_started_at, refund_evidence_response_received_at, refund_evidence_verified_at, refund_evidence_gateway_identity, refund_evidence_gateway_key_fingerprint) = 0 OR (num_nonnulls(refund_evidence_version, refund_evidence_request_id, refund_evidence_original_payment_id, refund_evidence_administrator_user_id, refund_evidence_amount_minor_units, refund_evidence_is_partial, refund_evidence_provider_reference, refund_evidence_result_code, refund_evidence_payment_status, refund_evidence_request_dttm, refund_evidence_response_dttm, refund_evidence_request_started_at, refund_evidence_response_received_at, refund_evidence_verified_at, refund_evidence_gateway_identity, refund_evidence_gateway_key_fingerprint) = 16 AND refund_evidence_version = 1 AND provider = 2 AND operation = 2 AND state <> 1 AND refund_evidence_request_id <> '00000000-0000-0000-0000-000000000000'::uuid AND refund_evidence_original_payment_id <> '00000000-0000-0000-0000-000000000000'::uuid AND refund_evidence_administrator_user_id <> '00000000-0000-0000-0000-000000000000'::uuid AND refund_evidence_amount_minor_units > 0 AND refund_evidence_provider_reference = provider_reference AND length(btrim(refund_evidence_provider_reference)) > 0 AND refund_evidence_result_code = 0 AND refund_evidence_payment_status IN (9, 10) AND refund_evidence_request_dttm ~ '^[0-9]{14}$' AND refund_evidence_response_dttm ~ '^[0-9]{14}$' AND isfinite(refund_evidence_request_started_at) AND isfinite(refund_evidence_response_received_at) AND isfinite(refund_evidence_verified_at) AND started_at IS NOT NULL AND started_at <= refund_evidence_request_started_at AND refund_evidence_request_started_at <= refund_evidence_response_received_at AND refund_evidence_response_received_at <= refund_evidence_verified_at AND refund_evidence_gateway_identity ~ '^[0-9a-f]{64}$' AND refund_evidence_gateway_key_fingerprint ~ '^[0-9a-f]{64}$')");
+
                             t.HasCheckConstraint("ck_payments_return_provider_attempts_diagnostic_consistent", "(state IN (4, 5) AND diagnostic IS NOT NULL AND length(btrim(diagnostic)) > 0) OR (state IN (1, 2) AND diagnostic IS NULL) OR state = 3");
 
                             t.HasCheckConstraint("ck_payments_return_provider_attempts_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'::uuid");
