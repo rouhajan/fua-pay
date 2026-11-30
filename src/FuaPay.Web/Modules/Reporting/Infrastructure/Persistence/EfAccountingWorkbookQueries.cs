@@ -92,8 +92,10 @@ internal sealed class EfAccountingWorkbookQueries(FuaPayDbContext db)
         var paymentIds = payments.Select(item => item.Id).ToArray();
         var initiations = await ReadAsync(db.PaymentInitiations.Where(item => paymentIds.Contains(item.PaymentId))
             .Select(item => new AccountingInitiation(item.PaymentId, item.Provider, item.State, item.OrderNumber)), token);
+        // Match the admin read model: unresolved evidence also requires attention after queue completion.
         var recoveries = await ReadAsync(db.CsobPaymentRecoveries.Where(item => paymentIds.Contains(item.PaymentId))
-            .Select(item => new AccountingRecovery(item.PaymentId, item.State)), token);
+            .Select(item => new AccountingRecovery(item.PaymentId, item.PaidEvidenceConflictReason.HasValue
+                ? (int)PaymentReconciliationState.RequiresAttention : item.State)), token);
         var attempts = await ReadAsync(db.SettlementReturnProviderAttempts
             .Where(item => returnIds.Contains(item.SettlementReturnId)), token);
         var manualTopUps = await ReadAsync(db.ManualCreditTopUpCommands.Where(item => movementOps.Contains(item.CommandId) ||
