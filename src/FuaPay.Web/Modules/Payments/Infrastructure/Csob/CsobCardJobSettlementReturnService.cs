@@ -229,6 +229,21 @@ public sealed class CsobCardJobSettlementReturnService :
             ?? throw new CreditAccountNotFoundException(
                 payment.CustomerUserId);
 
+        // The locked account contains the immutable original ledger movements.
+        // Unrelated available funds cannot establish this payment's provenance.
+        var originalCredit = account.Movements.SingleOrDefault(
+            movement => movement.OperationId == payment.Id);
+        if (
+            account.OwnerId != payment.CustomerUserId ||
+            originalCredit is null ||
+            originalCredit.Type != CreditMovementType.Credit ||
+            originalCredit.Amount != payment.Amount)
+        {
+            throw TopUpNotAllowed(
+                payment.Id,
+                "the original credit movement is missing or does not match the payment");
+        }
+
         var candidate = new SettlementReturn(
             Guid.NewGuid(),
             command.RequestId,
