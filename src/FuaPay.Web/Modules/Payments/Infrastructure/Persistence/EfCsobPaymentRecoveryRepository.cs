@@ -195,6 +195,7 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                             verified_expiry_signature = {expirySignature},
                             verified_expiry_observed_at = {expiryObservedAt},
                             state = CASE
+                                WHEN paid_evidence_conflict_reason IS NOT NULL THEN state
                                 WHEN state IN
                                 (
                                     {(int)PaymentReconciliationState.Completed},
@@ -204,6 +205,7 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                                 ELSE state
                             END,
                             next_attempt_at = CASE
+                                WHEN paid_evidence_conflict_reason IS NOT NULL THEN next_attempt_at
                                 WHEN state IN
                                 (
                                     {(int)PaymentReconciliationState.Completed},
@@ -215,11 +217,13 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                                 ELSE next_attempt_at
                             END,
                             completed_at = CASE
+                                WHEN paid_evidence_conflict_reason IS NOT NULL THEN completed_at
                                 WHEN state = {(int)PaymentReconciliationState.Completed}
                                     THEN NULL
                                 ELSE completed_at
                             END,
                             last_error = CASE
+                                WHEN paid_evidence_conflict_reason IS NOT NULL THEN last_error
                                 WHEN state = {(int)PaymentReconciliationState.RequiresAttention}
                                     THEN NULL
                                 ELSE last_error
@@ -728,7 +732,8 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                         $"Leased reconciliation '{entity.PaymentId}' nemá provider reference."),
                 entity.AttemptCount,
                 leaseToken,
-                entity.VerifiedExpiryObservedAt));
+                entity.VerifiedExpiryObservedAt,
+                entity.Version));
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
@@ -738,7 +743,18 @@ internal sealed class EfCsobPaymentRecoveryRepository :
         return claims;
     }
 
-    public Task<bool> RescheduleAsync(
+    public async Task<bool> RescheduleAsync(
+        CsobPaymentRecoveryClaim claim,
+        DateTimeOffset attemptedAt,
+        DateTimeOffset nextAttemptAt,
+        int? gatewayPaymentStatus,
+        int? resultCode,
+        string? error,
+        CancellationToken cancellationToken = default) =>
+        await RescheduleClaimAsync(claim, attemptedAt, nextAttemptAt, gatewayPaymentStatus, resultCode, error, cancellationToken)
+            is not null;
+
+    public Task<PaymentReconciliationState?> RescheduleClaimAsync(
         CsobPaymentRecoveryClaim claim,
         DateTimeOffset attemptedAt,
         DateTimeOffset nextAttemptAt,
@@ -766,7 +782,7 @@ internal sealed class EfCsobPaymentRecoveryRepository :
             cancellationToken);
     }
 
-    public Task<bool> MarkRequiresAttentionAsync(
+    public async Task<bool> MarkRequiresAttentionAsync(
         CsobPaymentRecoveryClaim claim,
         DateTimeOffset attemptedAt,
         int? gatewayPaymentStatus,
@@ -781,7 +797,7 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                 nameof(error));
         }
 
-        return TransitionClaimAsync(
+        return await TransitionClaimAsync(
             claim,
             PaymentReconciliationState.RequiresAttention,
             attemptedAt,
@@ -790,7 +806,7 @@ internal sealed class EfCsobPaymentRecoveryRepository :
             resultCode,
             error,
             completedAt: null,
-            cancellationToken);
+            cancellationToken) is not null;
     }
 
     public async Task<bool> MarkCompletedAsync(
@@ -816,13 +832,7 @@ internal sealed class EfCsobPaymentRecoveryRepository :
         ValidateClaim(claim);
         ValidateTimestamp(attemptedAt, nameof(attemptedAt));
 
-        var entity = await _dbContext.CsobPaymentRecoveries
-            .SingleOrDefaultAsync(
-                item =>
-                    item.PaymentId == claim.PaymentId &&
-                    item.State == (int)PaymentReconciliationState.Leased &&
-                    item.LeaseToken == claim.LeaseToken,
-                cancellationToken);
+        var entity = await LockLiveClaimAsync(claim, attemptedAt, cancellationToken);
 
         if (entity is null)
         {
@@ -833,9 +843,14 @@ internal sealed class EfCsobPaymentRecoveryRepository :
             entity.VerifiedExpiryObservedAt !=
                 claim.VerifiedExpiryObservedAt;
 
-        entity.State = evidenceArrivedDuringClaim
-            ? (int)PaymentReconciliationState.Scheduled
-            : (int)PaymentReconciliationState.Completed;
+        var conflict = entity.PaidEvidenceConflictReason.HasValue ||
+            entity.PaidEvidenceVersion.HasValue && (resultCode != 0 || gatewayPaymentStatus is not (7 or 8));
+
+        entity.State = conflict
+            ? (int)PaymentReconciliationState.RequiresAttention
+            : evidenceArrivedDuringClaim
+                ? (int)PaymentReconciliationState.Scheduled
+                : (int)PaymentReconciliationState.Completed;
         entity.AttemptCount = checked(entity.AttemptCount + 1);
         entity.NextAttemptAt = attemptedAt;
         entity.LeaseToken = null;
@@ -843,16 +858,18 @@ internal sealed class EfCsobPaymentRecoveryRepository :
         entity.LastAttemptAt = attemptedAt;
         entity.LastGatewayPaymentStatus = gatewayPaymentStatus;
         entity.LastResultCode = resultCode;
-        entity.LastError = null;
+        entity.LastError = conflict ? "Unresolved CSOB paid evidence conflict." : null;
         entity.UpdatedAt = Max(entity.UpdatedAt, attemptedAt);
-        entity.CompletedAt = evidenceArrivedDuringClaim
+        entity.CompletedAt = conflict || evidenceArrivedDuringClaim
             ? null
             : attemptedAt;
         entity.Version = checked(entity.Version + 1);
 
         await SaveAndClearAsync(cancellationToken);
-        return evidenceArrivedDuringClaim
-            ? CsobPaymentRecoveryCompletion.RescheduledForNewEvidence
+        return conflict
+            ? CsobPaymentRecoveryCompletion.RequiresAttention
+            : evidenceArrivedDuringClaim
+                ? CsobPaymentRecoveryCompletion.RescheduledForNewEvidence
             : CsobPaymentRecoveryCompletion.Completed;
     }
 
@@ -875,10 +892,12 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                 on recovery.PaymentId equals initiation.PaymentId
                 into initiations
             from initiation in initiations.DefaultIfEmpty()
-            where openStates.Contains(recovery.State)
+            // An unresolved evidence conflict needs operator review even if the
+            // scheduler has already completed the row or another worker owns it.
+            where openStates.Contains(recovery.State) || recovery.PaidEvidenceConflictReason.HasValue
             orderby
-                recovery.State == (int)PaymentReconciliationState.RequiresAttention
-                    descending,
+                (recovery.State == (int)PaymentReconciliationState.RequiresAttention ||
+                    recovery.PaidEvidenceConflictReason.HasValue) descending,
                 recovery.NextAttemptAt,
                 recovery.PaymentId
             select new PaymentReconciliationAdminItem(
@@ -886,7 +905,9 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                 PaymentProvider.Csob,
                 recovery.ProviderReference,
                 initiation == null ? null : initiation.CorrelationId,
-                (PaymentReconciliationState)recovery.State,
+                recovery.PaidEvidenceConflictReason.HasValue
+                    ? PaymentReconciliationState.RequiresAttention
+                    : (PaymentReconciliationState)recovery.State,
                 recovery.AttemptCount,
                 recovery.NextAttemptAt,
                 recovery.LeaseExpiresAt,
@@ -894,13 +915,15 @@ internal sealed class EfCsobPaymentRecoveryRepository :
                 recovery.LastBrowserReturnAt,
                 recovery.LastGatewayPaymentStatus,
                 recovery.LastResultCode,
-                recovery.LastError,
+                recovery.PaidEvidenceConflictReason.HasValue
+                    ? "Unresolved CSOB paid evidence conflict."
+                    : recovery.LastError,
                 recovery.UpdatedAt))
             .Take(limit)
             .ToArrayAsync(cancellationToken);
     }
 
-    private async Task<bool> TransitionClaimAsync(
+    private async Task<PaymentReconciliationState?> TransitionClaimAsync(
         CsobPaymentRecoveryClaim claim,
         PaymentReconciliationState targetState,
         DateTimeOffset attemptedAt,
@@ -914,17 +937,18 @@ internal sealed class EfCsobPaymentRecoveryRepository :
         ValidateClaim(claim);
         ValidateTimestamp(attemptedAt, nameof(attemptedAt));
 
-        var entity = await _dbContext.CsobPaymentRecoveries
-            .SingleOrDefaultAsync(
-                item =>
-                    item.PaymentId == claim.PaymentId &&
-                    item.State == (int)PaymentReconciliationState.Leased &&
-                    item.LeaseToken == claim.LeaseToken,
-                cancellationToken);
+        var entity = await LockLiveClaimAsync(claim, attemptedAt, cancellationToken);
 
         if (entity is null)
         {
-            return false;
+            return null;
+        }
+
+        if (entity.PaidEvidenceConflictReason.HasValue)
+        {
+            targetState = PaymentReconciliationState.RequiresAttention;
+            error = "Unresolved CSOB paid evidence conflict.";
+            nextAttemptAt = attemptedAt;
         }
 
         entity.State = (int)targetState;
@@ -941,7 +965,26 @@ internal sealed class EfCsobPaymentRecoveryRepository :
         entity.Version = checked(entity.Version + 1);
 
         await SaveAndClearAsync(cancellationToken);
-        return true;
+        return targetState;
+    }
+
+    private async Task<CsobPaymentRecoveryEntity?> LockLiveClaimAsync(
+        CsobPaymentRecoveryClaim claim,
+        DateTimeOffset attemptedAt,
+        CancellationToken cancellationToken)
+    {
+        var rows = await _dbContext.CsobPaymentRecoveries.FromSqlInterpolated(
+            $"""
+            SELECT * FROM payments.csob_payment_reconciliation
+            WHERE payment_id = {claim.PaymentId} AND lease_token = {claim.LeaseToken}
+            FOR UPDATE
+            """).ToListAsync(cancellationToken);
+        var row = rows.SingleOrDefault();
+        var decisionAt = claim.DecisionClock?.GetUtcNow() ?? attemptedAt;
+        return row is not null && row.State == (int)PaymentReconciliationState.Leased &&
+            row.ProviderReference == claim.ProviderReference && row.Version >= claim.Version &&
+            row.LeaseExpiresAt > decisionAt
+            ? row : null;
     }
 
     private async Task<int> ExecuteAuditedBatchAsync(

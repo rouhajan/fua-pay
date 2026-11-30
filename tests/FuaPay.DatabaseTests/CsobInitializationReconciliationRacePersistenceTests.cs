@@ -1,7 +1,4 @@
 ﻿using System.Net;
-using System.Net.Http.Json;
-using System.Security.Cryptography;
-using System.Text;
 
 using FuaPay.Web.BuildingBlocks.Application;
 using FuaPay.Web.BuildingBlocks.Auditing;
@@ -130,7 +127,7 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
         {
             await AddPreparedPaymentAsync(payment);
             await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
-                () => reconciliation.ReconcileAsync(payment.Id, payId));
+                () => reconciliation.ReconcileAsync(new CsobPaymentRecoveryClaim(payment.Id, payId, 0, Guid.NewGuid())));
             Assert.Equal(paymentReads, reads.PaymentReadCount);
             Assert.Equal(0, gateway.StatusRequests);
             Assert.Equal(0, gateway.InitializationRequests);
@@ -191,7 +188,8 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
             initiation.MarkUncertain("Synthetic pending initialization", AttemptAt, payId);
             await initiations.SaveAsync(initiation, cancellation.Token);
 
-            attempt = reconciliation.ReconcileAsync(payment.Id, payId, cancellation.Token);
+            var claim = await CsobReconciliationTestSetup.SeedClaimAsync(services, payment.Id, payId, AttemptAt);
+            attempt = reconciliation.ReconcileAsync(claim, cancellation.Token);
             await gateway.WaitForStatusRequestAsync(attempt);
             var expectedStatus = PaymentStatus.Created;
             string? expectedReference = null;
@@ -220,8 +218,9 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
                 }
                 if (conflict == "already-succeeded")
                 {
-                    Assert.True(await web.GetRequiredService<IPaymentSettlementService>().CompleteAsync(
-                        new VerifiedPaymentConfirmation(PaymentProvider.Csob, payId, payment.Amount), cancellation.Token));
+                    Assert.True(await web.GetRequiredService<IPaymentSettlementService>().CompleteCoreAsync(
+                        new VerifiedPaymentConfirmation(PaymentProvider.Csob, payId, payment.Amount),
+                        payment.Id, AttemptAt, cancellation.Token));
                     expectedStatus = PaymentStatus.Succeeded;
                 }
             }
@@ -287,21 +286,17 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
     private static CsobPaymentReconciliationService CreateBindingTestReconciliation(
         IServiceProvider services,
         HttpClient http,
-        ICsobGatewaySignature signature,
+        SignedGatewayHandler signature,
         IPaymentInitiationRepository initiations,
         IPaymentRepository? payments = null)
     {
         var clock = new FixedTimeProvider(AttemptAt);
-        return new CsobPaymentReconciliationService(
-            new CsobGatewayClient(http, Gateway, new CsobGatewayAvailability(IsEnabled: true), signature, clock),
-            payments ?? services.GetRequiredService<IPaymentRepository>(),
-            initiations,
-            services.GetRequiredService<ICsobVerifiedReturnEvidenceReader>(),
-            services.GetRequiredService<ICsobExpiryCorrectionGuard>(),
-            services.GetRequiredService<IPaymentSettlementService>(),
-            services.GetRequiredService<IApplicationTransaction>(),
+        return CsobReconciliationTestSetup.CreateReconciliation(
+            services,
+            new CsobGatewayClient(http, Gateway, new CsobGatewayAvailability(IsEnabled: true), signature.Signature, clock),
             clock,
-            services.GetRequiredService<IAuditTrail>());
+            payments,
+            initiations);
     }
 
     private sealed class BindingTestInitiationRepository(IPaymentInitiationRepository inner) : IPaymentInitiationRepository
@@ -355,8 +350,8 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
         using var workerScope = _factory.Services.CreateScope();
         var clock = new FixedTimeProvider(AttemptAt);
         var availability = new CsobGatewayAvailability(IsEnabled: true);
-        var webClient = new CsobGatewayClient(webHttp, Gateway, availability, webGateway, clock);
-        var workerClient = new CsobGatewayClient(workerHttp, Gateway, availability, workerGateway, clock);
+        var webClient = new CsobGatewayClient(webHttp, Gateway, availability, webGateway.Signature, clock);
+        var workerClient = new CsobGatewayClient(workerHttp, Gateway, availability, workerGateway.Signature, clock);
         var webServices = webScope.ServiceProvider;
         var webInitiation = new PaymentInitiationService(
             webServices.GetRequiredService<IPaymentRepository>(),
@@ -536,8 +531,8 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
         using var workerScope = _factory.Services.CreateScope();
         var clock = new FixedTimeProvider(AttemptAt);
         var availability = new CsobGatewayAvailability(IsEnabled: true);
-        var webClient = new CsobGatewayClient(webHttp, Gateway, availability, webGateway, clock);
-        var workerClient = new CsobGatewayClient(workerHttp, Gateway, availability, workerGateway, clock);
+        var webClient = new CsobGatewayClient(webHttp, Gateway, availability, webGateway.Signature, clock);
+        var workerClient = new CsobGatewayClient(workerHttp, Gateway, availability, workerGateway.Signature, clock);
         var webServices = webScope.ServiceProvider;
         var webInitiation = new PaymentInitiationService(
             webServices.GetRequiredService<IPaymentRepository>(),
@@ -685,22 +680,14 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
 
     private static CsobPaymentRecoveryProcessor CreateWorker(
         IServiceProvider services,
-        ICsobGatewayClient client,
+        ICsobVerifiedStatusClient client,
         TimeProvider clock,
         RecoveryReadBarrier? barrier = null)
     {
         var transaction = services.GetRequiredService<IApplicationTransaction>();
         var audit = services.GetRequiredService<IAuditTrail>();
-        var reconciliation = new CsobPaymentReconciliationService(
-            client,
-            (IPaymentRepository?)barrier ?? services.GetRequiredService<IPaymentRepository>(),
-            (IPaymentInitiationRepository?)barrier ?? services.GetRequiredService<IPaymentInitiationRepository>(),
-            services.GetRequiredService<ICsobVerifiedReturnEvidenceReader>(),
-            services.GetRequiredService<ICsobExpiryCorrectionGuard>(),
-            services.GetRequiredService<IPaymentSettlementService>(),
-            transaction,
-            clock,
-            audit);
+        var reconciliation = CsobReconciliationTestSetup.CreateReconciliation(
+            services, client, clock, barrier, barrier);
         return new CsobPaymentRecoveryProcessor(
             services.GetRequiredService<ICsobPaymentRecoveryRepository>(),
             reconciliation, transaction, Reconciliation, clock, audit,
@@ -840,9 +827,9 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
                 payment.Id)
             : null;
         var webClient = new CsobGatewayClient(
-            webHttp, Gateway, availability, webGateway, timeProvider);
+            webHttp, Gateway, availability, webGateway.Signature, timeProvider);
         var workerClient = new CsobGatewayClient(
-            workerHttp, Gateway, availability, workerGateway, timeProvider);
+            workerHttp, Gateway, availability, workerGateway.Signature, timeProvider);
         var webInitiation = new PaymentInitiationService(
             webServices.GetRequiredService<IPaymentRepository>(),
             webServices.GetRequiredService<IPaymentInitiationRepository>(),
@@ -850,16 +837,8 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
             webServices.GetRequiredService<IApplicationTransaction>(),
             timeProvider,
             webServices.GetRequiredService<IAuditTrail>());
-        var reconciliation = new CsobPaymentReconciliationService(
-            workerClient,
-            (IPaymentRepository?)readBarrier ?? workerPayments,
-            (IPaymentInitiationRepository?)readBarrier ?? workerInitiations,
-            workerServices.GetRequiredService<ICsobVerifiedReturnEvidenceReader>(),
-            workerServices.GetRequiredService<ICsobExpiryCorrectionGuard>(),
-            workerServices.GetRequiredService<IPaymentSettlementService>(),
-            workerServices.GetRequiredService<IApplicationTransaction>(),
-            timeProvider,
-            workerServices.GetRequiredService<IAuditTrail>());
+        var reconciliation = CsobReconciliationTestSetup.CreateReconciliation(
+            workerServices, workerClient, timeProvider, readBarrier, readBarrier);
         var processor = new CsobPaymentRecoveryProcessor(
             workerServices.GetRequiredService<ICsobPaymentRecoveryRepository>(),
             reconciliation,
@@ -1250,11 +1229,13 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
         string responsePayId,
         bool allowInitialization,
         int statusResultCode = 0,
-        int paymentStatus = 1) : HttpMessageHandler, ICsobGatewaySignature
+        int paymentStatus = 1) : HttpMessageHandler
     {
         private const string GatewayTimestamp = "20261118122517";
 
-        private readonly RSA _key = RSA.Create(2048);
+        private readonly TestCsobKeys _keys = new();
+
+        public CsobGatewaySignature Signature => _keys.Signature;
         private readonly TaskCompletionSource _statusRequested =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _releaseStatus =
@@ -1275,19 +1256,6 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
         }
 
         public void ReleaseStatusResponse() => _releaseStatus.SetResult();
-
-        public string Sign(string textToSign) =>
-            Convert.ToBase64String(_key.SignData(
-                Encoding.UTF8.GetBytes(textToSign),
-                HashAlgorithmName.SHA256,
-                RSASignaturePadding.Pkcs1));
-
-        public bool Verify(string textToSign, string signature) =>
-            _key.VerifyData(
-                Encoding.UTF8.GetBytes(textToSign),
-                Convert.FromBase64String(signature),
-                HashAlgorithmName.SHA256,
-                RSASignaturePadding.Pkcs1);
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -1318,24 +1286,13 @@ public sealed class CsobInitializationReconciliationRacePersistenceTests :
         {
             if (disposing)
             {
-                _key.Dispose();
+                _keys.Dispose();
             }
 
             base.Dispose(disposing);
         }
 
         private HttpResponseMessage CreateResponse(string payId, int resultCode, int status) =>
-            new(HttpStatusCode.OK)
-            {
-                Content = JsonContent.Create(new
-                {
-                    payId,
-                    dttm = GatewayTimestamp,
-                    resultCode,
-                    resultMessage = "OK",
-                    paymentStatus = status,
-                    signature = Sign(FormattableString.Invariant($"{payId}|{GatewayTimestamp}|{resultCode}|OK|{status}"))
-                })
-            };
+            _keys.Status(payId, GatewayTimestamp, resultCode, status);
     }
 }
