@@ -1867,6 +1867,105 @@ public sealed class CsobGatewayClientTests
                 entry.Contains(decodedSignature, StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(null, 9)]
+    [InlineData(null, 10)]
+    [InlineData(2500L, 9)]
+    [InlineData(2500L, 10)]
+    public async Task RefundWithObservationAsync_BindsDirectRequestAndVerifiedReply(
+        long? amount, int status)
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        using var handler = SignedStatusHandler(
+            crypto.SignGateway, paymentStatus: status);
+        var receivedAt = CurrentTime.AddSeconds(2);
+        var verifiedAt = CurrentTime.AddSeconds(3);
+        var client = CreateClient(
+            handler, crypto.Signature,
+            timeProvider: new SequenceTimeProvider(CurrentTime, receivedAt, verifiedAt));
+
+        var observation = await client.RefundWithObservationAsync("testpayid001", amount);
+
+        Assert.Equal("testpayid001", observation.Result.PayId);
+        Assert.Equal(0, observation.Result.ResultCode);
+        Assert.Equal(status, observation.Result.PaymentStatus);
+        Assert.Equal(amount, observation.RequestedAmountMinorUnits);
+        Assert.Equal("20260701120000", observation.RequestDttm);
+        Assert.Equal("20260701120001", observation.ResponseDttm);
+        Assert.Equal(CurrentTime, observation.RequestStartedAt);
+        Assert.Equal(receivedAt, observation.ResponseReceivedAt);
+        Assert.Equal(verifiedAt, observation.VerifiedAt);
+        Assert.Equal(crypto.GatewayKeyFingerprint, observation.GatewayKeyFingerprint);
+        var expectedIdentity = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            "csob\nv1.9\nhttps://iapi.iplatebnibrana.csob.cz/\nM1MIPS0000")));
+        Assert.Equal(expectedIdentity, observation.GatewayIdentity);
+        Assert.Equal(1, handler.RequestCount);
+        Assert.Equal(HttpMethod.Put, handler.Request!.Method);
+        using var json = JsonDocument.Parse(handler.RequestBody);
+        var request = json.RootElement;
+        Assert.Equal("testpayid001", request.GetProperty("payId").GetString());
+        if (amount.HasValue)
+        {
+            Assert.Equal(amount.Value, request.GetProperty("amount").GetInt64());
+        }
+        else
+        {
+            Assert.False(request.TryGetProperty("amount", out _));
+        }
+    }
+
+    [Fact]
+    public async Task RefundWithObservationAsync_RejectsUntrustedVerifierBeforeSending()
+    {
+        using var handler = SignedStatusHandler(_ => "synthetic");
+        var client = CreateClient(handler, new RecordingSignature { VerificationResult = true });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.RefundWithObservationAsync("testpayid001", 2500));
+        Assert.Equal(0, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task RefundWithObservationAsync_RejectsWrongSignatureWithoutRepeating()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        using var wrong = new CryptographicGatewayFixture();
+        using var handler = SignedStatusHandler(wrong.SignGateway, paymentStatus: 10);
+        var client = CreateClient(handler, crypto.Signature);
+
+        await Assert.ThrowsAsync<CsobGatewayException>(
+            () => client.RefundWithObservationAsync("testpayid001", 2500));
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task RefundWithObservationAsync_RejectsWrongPaymentWithoutRepeating()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        using var handler = SignedStatusHandler(
+            crypto.SignGateway, payId: "otherpay0001", paymentStatus: 10);
+        var client = CreateClient(handler, crypto.Signature);
+
+        await Assert.ThrowsAsync<CsobGatewayException>(
+            () => client.RefundWithObservationAsync("testpayid001", 2500));
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task RefundWithObservationAsync_RejectsBackwardVerificationClock()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        using var handler = SignedStatusHandler(crypto.SignGateway, paymentStatus: 10);
+        var client = CreateClient(
+            handler, crypto.Signature,
+            timeProvider: new SequenceTimeProvider(
+                CurrentTime, CurrentTime.AddSeconds(2), CurrentTime.AddSeconds(1)));
+
+        await Assert.ThrowsAsync<CsobGatewayException>(
+            () => client.RefundWithObservationAsync("testpayid001", 2500));
+        Assert.Equal(1, handler.RequestCount);
+    }
+
     private static CsobGatewayClient CreateClient(
         HttpMessageHandler handler,
         ICsobGatewaySignature signature,

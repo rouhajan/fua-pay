@@ -354,7 +354,57 @@ public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusC
     public async Task<CsobPaymentRefundResult> RefundAsync(
         string payId,
         long? amountMinorUnits = null,
+        CancellationToken cancellationToken = default) =>
+        (await ReadRefundAsync(payId, amountMinorUnits, cancellationToken)).Result;
+
+    // This records what this application verified for one direct request.
+    // The requested amount is not a bank-signed refund amount or replay authority.
+    internal async Task<CsobVerifiedRefundObservation> RefundWithObservationAsync(
+        string payId,
+        long? amountMinorUnits = null,
         CancellationToken cancellationToken = default)
+    {
+        if (_signature is not CsobGatewaySignature verifier ||
+            !string.Equals(_httpClient.BaseAddress?.AbsoluteUri, _configuration.ApiBaseUri.AbsoluteUri, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "A verified refund observation requires the configured CSOB client and RSA verifier.");
+        }
+
+        var (result, requestDttm, responseDttm, requestStartedAt, responseReceivedAt) =
+            await ReadRefundAsync(payId, amountMinorUnits, cancellationToken);
+        var verifiedAt = _timeProvider.GetUtcNow();
+        if (requestStartedAt > responseReceivedAt || responseReceivedAt > verifiedAt)
+        {
+            throw new CsobGatewayException("Časy ověření odpovědi payment/refund nejsou v pořadí.");
+        }
+
+        var gatewayAuthority = _configuration.ApiBaseUri.GetComponents(
+            UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+        var gatewayIdentity = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            string.Join('\n', "csob", ApiVersion, gatewayAuthority, _configuration.MerchantId))));
+
+        return new CsobVerifiedRefundObservation(
+            result,
+            amountMinorUnits,
+            requestDttm,
+            responseDttm,
+            requestStartedAt,
+            responseReceivedAt,
+            verifiedAt,
+            gatewayIdentity,
+            verifier.GetVerificationKeyFingerprint());
+    }
+
+    private async Task<(
+        CsobPaymentRefundResult Result,
+        string RequestDttm,
+        string ResponseDttm,
+        DateTimeOffset RequestStartedAt,
+        DateTimeOffset ResponseReceivedAt)> ReadRefundAsync(
+        string payId,
+        long? amountMinorUnits,
+        CancellationToken cancellationToken)
     {
         _availability.EnsureEnabled();
         var normalizedPayId = CsobPayId.RequireGatewayInput(payId);
@@ -399,7 +449,7 @@ public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusC
                 "Odpověď payment/refund patří jiné platbě než požadované payId.");
         }
 
-        return new CsobPaymentRefundResult(
+        var result = new CsobPaymentRefundResult(
             responsePayId,
             gatewayResponse.ResultCode,
             RequireResponseValue(
@@ -410,6 +460,8 @@ public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusC
                     "Odpověď payment/refund neobsahuje stav platby."),
             gatewayResponse.AuthCode,
             gatewayResponse.StatusDetail);
+
+        return (result, dttm, gatewayResponse.Dttm!, requestStartedAt, responseReceivedAt);
     }
 
     private Uri CreateProcessUri(string payId)
