@@ -16,13 +16,22 @@ concurrency:
 
 jobs:
   verify:
-    name: verify
+    name: ${{ matrix.check_name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - postgres: "18.4"
+            check_name: verify
+          - postgres: "16.15"
+            check_name: verify (PostgreSQL 16)
+
     services:
       postgres:
-        image: postgres:18.4
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: ci-admin-not-secret
         ports:
@@ -216,8 +225,13 @@ jobs:
         env:
           FUA_PAY_DATABASE_TESTS_ALLOWED: "1"
           ConnectionStrings__FuaPay: "Host=127.0.0.1;Port=5432;Database=fuapay_test_ci;Username=fuapay_deployer;Password=ci-deployer-not-secret;Pooling=false"
+          Receipts__RegularFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          Receipts__BoldFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
         run: |
           set -euo pipefail
+
+          test -f "$Receipts__RegularFontPath" && test -r "$Receipts__RegularFontPath" || { echo "Regular PDF test font missing or unreadable" >&2; exit 1; }
+          test -f "$Receipts__BoldFontPath" && test -r "$Receipts__BoldFontPath" || { echo "Bold PDF test font missing or unreadable" >&2; exit 1; }
 
           dotnet test \
             tests/FuaPay.DatabaseTests/FuaPay.DatabaseTests.csproj \
@@ -402,3 +416,38 @@ jobs:
             git status --short
             exit 1
           fi
+
+      # Keep the exact archive generated and checked by the production-version
+      # PostgreSQL job. This is an unsigned test artifact, not a release or deployment.
+      - name: Prepare verified staging candidate bundle
+        if: ${{ matrix.postgres == '16.15' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/fuapay-staging-candidate"
+          mkdir "$bundle"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cp "$RUNNER_TEMP/fuapay-linux-x64.tar.gz" "$bundle/"
+          cp "$RUNNER_TEMP/fuapay-migrations/fuapay-migrations.sql" "$bundle/"
+          cp "$RUNNER_TEMP/fuapay-migrations/fuapay-migrations.execution.sql" "$bundle/"
+          (
+            cd "$bundle"
+            sha256sum fuapay-linux-x64.tar.gz fuapay-migrations.sql fuapay-migrations.execution.sql > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+          printf 'tested_commit=%s\nsource_tree=%s\napplication_tree=%s\nrun_id=%s\nrun_attempt=%s\npostgresql=16.15\nstatus=TEST_ONLY_NO_DEPLOYMENT\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD:src/FuaPay.Web)" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$bundle/source.txt"
+          cat "$bundle/source.txt"
+          cat "$bundle/SHA256SUMS"
+
+      - name: Upload verified staging candidate
+        if: ${{ matrix.postgres == '16.15' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuapay-test-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fuapay-staging-candidate/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: false

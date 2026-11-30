@@ -58,6 +58,63 @@ internal sealed class CsobPaymentRecoveryConfiguration :
                     "verified_expiry_observed_at IS NOT NULL AND " +
                     "verified_expiry_observed_at >= created_at)");
                 table.HasCheckConstraint(
+                    "ck_csob_reconciliation_paid_evidence",
+                    """
+                    num_nonnulls(
+                        paid_evidence_version, paid_evidence_provider_reference, paid_evidence_order_number,
+                        paid_evidence_initiation_correlation_id, paid_evidence_purpose, paid_evidence_amount_minor_units,
+                        paid_evidence_result_code, paid_evidence_payment_status, paid_evidence_response_dttm,
+                        paid_evidence_request_started_at, paid_evidence_response_received_at, paid_evidence_verified_at,
+                        paid_evidence_gateway_identity, paid_evidence_gateway_key_fingerprint
+                    ) = 0 OR (
+                        num_nonnulls(
+                            paid_evidence_version, paid_evidence_provider_reference, paid_evidence_order_number,
+                            paid_evidence_initiation_correlation_id, paid_evidence_purpose, paid_evidence_amount_minor_units,
+                            paid_evidence_result_code, paid_evidence_payment_status, paid_evidence_response_dttm,
+                            paid_evidence_request_started_at, paid_evidence_response_received_at, paid_evidence_verified_at,
+                            paid_evidence_gateway_identity, paid_evidence_gateway_key_fingerprint
+                        ) = 14 AND
+                        paid_evidence_version = 1 AND provider_reference IS NOT NULL AND
+                        paid_evidence_provider_reference = provider_reference AND
+                        btrim(paid_evidence_provider_reference) = paid_evidence_provider_reference AND
+                        length(paid_evidence_provider_reference) BETWEEN 1 AND 15 AND
+                        paid_evidence_order_number BETWEEN 1 AND 9999999999 AND
+                        paid_evidence_initiation_correlation_id <> '00000000-0000-0000-0000-000000000000'::uuid AND
+                        paid_evidence_purpose IN (1, 2) AND paid_evidence_amount_minor_units > 0 AND
+                        paid_evidence_result_code = 0 AND paid_evidence_payment_status IN (7, 8) AND
+                        paid_evidence_response_dttm ~ '^[0-9]{14}$' AND
+                        isfinite(paid_evidence_request_started_at) AND isfinite(paid_evidence_response_received_at) AND
+                        isfinite(paid_evidence_verified_at) AND
+                        paid_evidence_request_started_at <= paid_evidence_response_received_at AND
+                        paid_evidence_response_received_at <= paid_evidence_verified_at AND
+                        paid_evidence_verified_at >= created_at AND
+                        paid_evidence_gateway_identity ~ '^[0-9a-f]{64}$' AND
+                        paid_evidence_gateway_key_fingerprint ~ '^[0-9a-f]{64}$'
+                    )
+                    """);
+                table.HasCheckConstraint(
+                    "ck_csob_reconciliation_paid_evidence_conflict",
+                    """
+                    num_nonnulls(
+                        paid_evidence_conflict_reason, paid_evidence_conflict_observed_at,
+                        paid_evidence_conflict_result_code, paid_evidence_conflict_payment_status
+                    ) = 0 OR (
+                        paid_evidence_version IS NOT NULL AND
+                        paid_evidence_conflict_reason IS NOT NULL AND
+                        paid_evidence_conflict_observed_at IS NOT NULL AND
+                        isfinite(paid_evidence_conflict_observed_at) AND
+                        (
+                            (paid_evidence_conflict_reason = 1 AND
+                             paid_evidence_conflict_result_code IS NOT NULL AND
+                             paid_evidence_conflict_payment_status IS NOT NULL AND
+                             NOT (paid_evidence_conflict_result_code = 0 AND paid_evidence_conflict_payment_status IN (7, 8)))
+                            OR
+                            (paid_evidence_conflict_reason IN (2, 3, 4) AND
+                             paid_evidence_conflict_result_code IS NULL AND paid_evidence_conflict_payment_status IS NULL)
+                        )
+                    )
+                    """);
+                table.HasCheckConstraint(
                     "ck_csob_reconciliation_lease_consistent",
                     "(state = 2 AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL) OR " +
                     "(state <> 2 AND lease_token IS NULL AND lease_expires_at IS NULL)");
@@ -117,6 +174,46 @@ internal sealed class CsobPaymentRecoveryConfiguration :
         builder.Property(item => item.LastError)
             .HasColumnName("last_error")
             .HasMaxLength(500);
+        builder.Property(item => item.PaidEvidenceVersion)
+            .HasColumnName("paid_evidence_version");
+        builder.Property(item => item.PaidEvidenceProviderReference)
+            .HasColumnName("paid_evidence_provider_reference")
+            .HasMaxLength(CsobPayId.MaximumLength);
+        builder.Property(item => item.PaidEvidenceOrderNumber)
+            .HasColumnName("paid_evidence_order_number");
+        builder.Property(item => item.PaidEvidenceInitiationCorrelationId)
+            .HasColumnName("paid_evidence_initiation_correlation_id");
+        builder.Property(item => item.PaidEvidencePurpose)
+            .HasColumnName("paid_evidence_purpose");
+        builder.Property(item => item.PaidEvidenceAmountMinorUnits)
+            .HasColumnName("paid_evidence_amount_minor_units");
+        builder.Property(item => item.PaidEvidenceResultCode)
+            .HasColumnName("paid_evidence_result_code");
+        builder.Property(item => item.PaidEvidencePaymentStatus)
+            .HasColumnName("paid_evidence_payment_status");
+        builder.Property(item => item.PaidEvidenceResponseDttm)
+            .HasColumnName("paid_evidence_response_dttm")
+            .HasMaxLength(14);
+        builder.Property(item => item.PaidEvidenceRequestStartedAt)
+            .HasColumnName("paid_evidence_request_started_at");
+        builder.Property(item => item.PaidEvidenceResponseReceivedAt)
+            .HasColumnName("paid_evidence_response_received_at");
+        builder.Property(item => item.PaidEvidenceVerifiedAt)
+            .HasColumnName("paid_evidence_verified_at");
+        builder.Property(item => item.PaidEvidenceGatewayIdentity)
+            .HasColumnName("paid_evidence_gateway_identity")
+            .HasMaxLength(CsobVerifiedPaidStatus.FingerprintLength);
+        builder.Property(item => item.PaidEvidenceGatewayKeyFingerprint)
+            .HasColumnName("paid_evidence_gateway_key_fingerprint")
+            .HasMaxLength(CsobVerifiedPaidStatus.FingerprintLength);
+        builder.Property(item => item.PaidEvidenceConflictReason)
+            .HasColumnName("paid_evidence_conflict_reason");
+        builder.Property(item => item.PaidEvidenceConflictObservedAt)
+            .HasColumnName("paid_evidence_conflict_observed_at");
+        builder.Property(item => item.PaidEvidenceConflictResultCode)
+            .HasColumnName("paid_evidence_conflict_result_code");
+        builder.Property(item => item.PaidEvidenceConflictPaymentStatus)
+            .HasColumnName("paid_evidence_conflict_payment_status");
         builder.Property(item => item.CreatedAt)
             .HasColumnName("created_at")
             .IsRequired();

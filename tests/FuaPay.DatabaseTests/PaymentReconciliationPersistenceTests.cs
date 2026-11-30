@@ -1058,8 +1058,7 @@ public sealed class PaymentReconciliationPersistenceTests :
         }
 
         public Task<CsobPaymentReconciliationResult> ReconcileAsync(
-            Guid paymentId,
-            string payId,
+            CsobPaymentRecoveryClaim claim,
             CancellationToken cancellationToken = default) =>
             Task.FromResult(new CsobPaymentReconciliationResult(
                 _paymentId,

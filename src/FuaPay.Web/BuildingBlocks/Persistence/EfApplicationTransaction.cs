@@ -46,6 +46,42 @@ internal sealed class EfApplicationTransaction :
         return ExecuteNewAsync(operation, cancellationToken);
     }
 
+    public async Task<T> ExecuteWithCommitReadbackAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+
+        if (_dbContext.Database.CurrentTransaction is not null ||
+            System.Transactions.Transaction.Current is not null)
+        {
+            throw new InvalidOperationException("An explicit transaction must own its commit.");
+        }
+
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            var result = await operation(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await transaction.CommitAsync(cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                // A failed acknowledgement does not tell us whether PostgreSQL committed.
+                throw new ApplicationCommitOutcomeUnknownException(exception);
+            }
+
+            return result;
+        }
+        catch
+        {
+            _dbContext.ChangeTracker.Clear();
+            throw;
+        }
+    }
+
     private async Task<T> ExecuteNewAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         CancellationToken cancellationToken)

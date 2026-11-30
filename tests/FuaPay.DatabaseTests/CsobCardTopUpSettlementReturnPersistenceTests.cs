@@ -7,8 +7,10 @@ using FuaPay.Web.Modules.Jobs.Application;
 using FuaPay.Web.Modules.Payments.Application;
 using FuaPay.Web.Modules.Payments.Domain;
 using FuaPay.Web.Modules.Payments.Infrastructure.Csob;
+using FuaPay.Web.Modules.Payments.Infrastructure.Persistence;
 
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -218,6 +220,61 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
         }
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("wrong-owner")]
+    [InlineData("wrong-type")]
+    [InlineData("wrong-amount")]
+    public async Task OriginalCreditMismatch_RejectsBeforeProviderOrReservation(
+        string provenance)
+    {
+        var scenario = await SeedAsync(12_500, provenance);
+        var gateway = new DirectGateway();
+        var command = Command(scenario);
+
+        try
+        {
+            CreditAccount before;
+            using (var beforeScope = _factory.Services.CreateScope())
+            {
+                before = Assert.IsType<CreditAccount>(
+                    await beforeScope.ServiceProvider
+                        .GetRequiredService<ICreditAccountRepository>()
+                        .FindByOwnerIdAsync(
+                            scenario.CustomerUserId,
+                            CancellationToken.None));
+            }
+            Assert.Equal(new Money(12_500), before.Balance);
+
+            var result = await CaptureAsync(() => RunAsync(command, gateway));
+
+            Assert.Equal(0, gateway.ReverseCalls);
+            Assert.Equal(0, gateway.StatusCalls);
+            Assert.False(result.Succeeded);
+            var error = Assert.IsType<CardTopUpSettlementReturnNotAllowedException>(
+                result.Error);
+            Assert.Equal(scenario.PaymentId, error.OriginalPaymentId);
+
+            using var verifyScope = _factory.Services.CreateScope();
+            var services = verifyScope.ServiceProvider;
+            Assert.Null(await services.GetRequiredService<ISettlementReturnRepository>()
+                .FindByRequestIdAsync(command.RequestId));
+            var after = Assert.IsType<CreditAccount>(
+                await services.GetRequiredService<ICreditAccountRepository>()
+                    .FindByOwnerIdAsync(
+                        scenario.CustomerUserId,
+                        CancellationToken.None));
+            Assert.Equal(before.Balance, after.Balance);
+            Assert.Equal(
+                before.Movements.Select(m => (m.OperationId, m.Type, m.Amount)),
+                after.Movements.Select(m => (m.OperationId, m.Type, m.Amount)));
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
     private static async Task<Captured<T>> CaptureAsync<T>(Func<Task<T>> action)
     {
         try
@@ -230,11 +287,105 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
         }
     }
 
+    [Theory]
+    [InlineData("none")]
+    [InlineData("before-confirm")]
+    [InlineData("after-confirm")]
+    [InlineData("before-evidence")]
+    [InlineData("after-evidence")]
+    [InlineData("invalid-signature")]
+    public async Task VerifiedRefund_PreservesEvidenceHoldAndExactlyOnceDebit(string mode)
+    {
+        var scenario = await SeedAsync(12_500);
+        var command = Command(scenario);
+        var fault = new RefundCommitFault(mode);
+        using var bank = new SyntheticSignedRefundGateway(scenario.PayId, null, TestTime,
+            fault.Arm, invalidRefundSignature: mode == "invalid-signature");
+        using var hooked = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.ConfigureDbContext<FuaPayDbContext>(options => options.AddInterceptors(fault))));
+
+        try
+        {
+            var completed = mode is "none" or "after-confirm";
+            var hasEvidence = mode is not ("before-evidence" or "invalid-signature");
+            var expectedOutcome = completed ? CardTopUpSettlementReturnOutcome.RefundCompleted :
+                CardTopUpSettlementReturnOutcome.RequiresAttention;
+            var execution = new CsobRefundExecution(bank.Client, hooked.Services.GetRequiredService<IServiceScopeFactory>());
+            var first = await RunAsync(command, bank.Client, hooked, execution);
+            Assert.Equal(expectedOutcome, first.Outcome);
+            Assert.Equal(mode is "none" or "invalid-signature" ? 0 : 1, fault.Injections);
+            Assert.Equal(1, bank.ReverseCalls);
+            Assert.Equal(1, bank.RefundCalls);
+            Assert.Equal(0, bank.StatusCalls);
+
+            async Task<CsobRefundEvidence?> ReadAsync()
+            {
+                using var scope = _factory.Services.CreateScope();
+                var services = scope.ServiceProvider;
+                var returned = Assert.IsType<SettlementReturn>(await services.GetRequiredService<ISettlementReturnRepository>()
+                    .FindByRequestIdAsync(command.RequestId));
+                Assert.Equal(completed ? SettlementReturnState.Completed : SettlementReturnState.RequiresAttention, returned.State);
+                var hold = Assert.IsType<CreditReturnHold>(await services.GetRequiredService<ICreditReturnHoldRepository>()
+                    .FindBySettlementReturnIdAsync(returned.Id));
+                Assert.Equal(completed ? CreditReturnHoldState.Consumed : CreditReturnHoldState.Active, hold.State);
+                var account = Assert.IsType<CreditAccount>(await services.GetRequiredService<ICreditAccountRepository>()
+                    .FindByOwnerIdAsync(scenario.CustomerUserId, CancellationToken.None));
+                Assert.Equal(completed ? Money.Zero : new Money(12_500), account.Balance);
+                var debitCount = account.Movements.Count(item => item.Type == CreditMovementType.Debit);
+                Assert.Equal(completed ? 1 : 0, debitCount);
+                var attempts = await services.GetRequiredService<ISettlementReturnProviderAttemptRepository>()
+                    .ListBySettlementReturnIdAsync(returned.Id);
+                var attempt = Assert.Single(attempts, item => item.Operation == SettlementReturnProviderOperation.Refund);
+                Assert.Equal(completed ? SettlementReturnProviderAttemptState.Confirmed : SettlementReturnProviderAttemptState.Uncertain, attempt.State);
+                var evidence = await services.GetRequiredService<ICsobRefundEvidenceStore>().FindAsync(attempt.Id);
+                if (hasEvidence)
+                {
+                    var recorded = Assert.IsType<CsobRefundEvidence>(evidence);
+                    Assert.Equal(command.RequestId, recorded.RequestId);
+                    Assert.Equal(command.AdministratorUserId, recorded.AdministratorUserId);
+                    Assert.Equal(scenario.PaymentId, recorded.OriginalPaymentId);
+                    Assert.Equal(12_500, recorded.AmountMinorUnits);
+                    Assert.False(recorded.IsPartial);
+                    Assert.Equal(10, recorded.PaymentStatus);
+                }
+                else
+                {
+                    Assert.Null(evidence);
+                }
+
+                var count = await services.GetRequiredService<FuaPayDbContext>().Database.SqlQuery<int>(
+                    $"""
+                    SELECT count(*)::int AS "Value" FROM audit.events
+                    WHERE entity_type = 'settlement-return' AND entity_id = {returned.Id.ToString()}
+                      AND action = {EfCsobRefundEvidenceStore.RecordedAction}
+                    """).SingleAsync();
+                Assert.Equal(hasEvidence ? 1 : 0, count);
+                return evidence;
+            }
+
+            var beforeReplay = await ReadAsync();
+            var replay = await RunAsync(command, bank.Client, refundExecution:
+                new CsobRefundExecution(bank.Client, _factory.Services.GetRequiredService<IServiceScopeFactory>()));
+            Assert.Equal(expectedOutcome, replay.Outcome);
+            Assert.Equal(first.SettlementReturnId, replay.SettlementReturnId);
+            Assert.Equal(1, bank.ReverseCalls);
+            Assert.Equal(1, bank.RefundCalls);
+            Assert.Equal(completed ? 0 : 1, bank.StatusCalls);
+            Assert.Equal(beforeReplay, await ReadAsync());
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
     private async Task<CardTopUpSettlementReturnResult> RunAsync(
         CardTopUpSettlementReturnCommand command,
-        ICsobGatewayClient gateway)
+        ICsobGatewayClient gateway,
+        WebApplicationFactory<Program>? host = null,
+        ICsobRefundExecution? refundExecution = null)
     {
-        using var scope = _factory.Services.CreateScope();
+        using var scope = (host ?? _factory).Services.CreateScope();
         var services = scope.ServiceProvider;
         var returnRepository = services.GetRequiredService<
             ISettlementReturnRepository>();
@@ -260,12 +411,15 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
             services.GetRequiredService<IApplicationTransaction>(),
             services.GetRequiredService<IAuditTrail>(),
             gateway,
+            refundExecution ?? new SyntheticRefundExecution(gateway),
             timeProvider);
         return await ((ICardTopUpSettlementReturnService)service)
             .ReturnAsync(command);
     }
 
-    private async Task<Scenario> SeedAsync(long creditMinorUnits)
+    private async Task<Scenario> SeedAsync(
+        long creditMinorUnits,
+        string? invalidProvenance = null)
     {
         using var scope = _factory.Services.CreateScope();
         var services = scope.ServiceProvider;
@@ -286,19 +440,74 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
             .AddAsync(payment);
 
         var account = new CreditAccount(Guid.NewGuid(), customerId);
-        account.Credit(
-            Guid.NewGuid(),
-            new Money(creditMinorUnits),
-            TestTime.AddMinutes(-7),
-            "Test CSOB top-up");
-        await services.GetRequiredService<ICreditAccountRepository>()
-            .AddAsync(account, CancellationToken.None);
+        var accounts = services.GetRequiredService<ICreditAccountRepository>();
+        Guid? otherAccountId = null;
+        switch (invalidProvenance)
+        {
+            case "wrong-owner":
+                var otherAccount = new CreditAccount(Guid.NewGuid(), Guid.NewGuid());
+                otherAccount.Credit(
+                    payment.Id, payment.Amount, TestTime.AddMinutes(-7),
+                    "Synthetic original credit of another owner");
+                await accounts.AddAsync(otherAccount, CancellationToken.None);
+                otherAccountId = otherAccount.Id;
+                goto case "missing";
+            case "wrong-type":
+                account.Credit(
+                    Guid.NewGuid(),
+                    new Money(creditMinorUnits + payment.Amount.MinorUnits),
+                    TestTime.AddMinutes(-8), "Synthetic independent credit");
+                account.Debit(
+                    payment.Id, payment.Amount, TestTime.AddMinutes(-7),
+                    "Synthetic debit with payment operation identity");
+                break;
+            case "wrong-amount":
+                account.Credit(
+                    payment.Id, new Money(1_000), TestTime.AddMinutes(-8),
+                    "Synthetic original credit with wrong amount");
+                account.Credit(
+                    Guid.NewGuid(), new Money(creditMinorUnits - 1_000),
+                    TestTime.AddMinutes(-7), "Synthetic independent credit");
+                break;
+            case null:
+                // A successfully settled top-up has its canonical original
+                // credit. A low available balance is the result of spending,
+                // not an incorrect original top-up amount.
+                account.Credit(
+                    payment.Id, payment.Amount, TestTime.AddMinutes(-8),
+                    "Test CSOB top-up");
+                if (creditMinorUnits < payment.Amount.MinorUnits)
+                {
+                    account.Debit(
+                        Guid.NewGuid(),
+                        new Money(payment.Amount.MinorUnits - creditMinorUnits),
+                        TestTime.AddMinutes(-7), "Prior synthetic spend");
+                }
+                else if (creditMinorUnits > payment.Amount.MinorUnits)
+                {
+                    account.Credit(
+                        Guid.NewGuid(),
+                        new Money(creditMinorUnits - payment.Amount.MinorUnits),
+                        TestTime.AddMinutes(-7), "Independent synthetic credit");
+                }
+                break;
+            case "missing":
+                account.Credit(
+                    Guid.NewGuid(), new Money(creditMinorUnits),
+                    TestTime.AddMinutes(-7), "Test CSOB top-up");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(invalidProvenance));
+        }
+
+        await accounts.AddAsync(account, CancellationToken.None);
 
         return new Scenario(
             payment.Id,
             customerId,
             account.Id,
-            payId);
+            payId,
+            otherAccountId);
     }
 
     private async Task DeleteAsync(Scenario scenario)
@@ -333,6 +542,13 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
             DELETE FROM credits.accounts WHERE id = {scenario.AccountId};
             DELETE FROM payments.payments WHERE id = {scenario.PaymentId};
             """);
+        if (scenario.OtherAccountId is Guid otherAccountId)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM credits.movements WHERE account_id = {otherAccountId};
+                DELETE FROM credits.accounts WHERE id = {otherAccountId};
+                """);
+        }
     }
 
     private static CardTopUpSettlementReturnCommand Command(Scenario scenario) =>
@@ -346,7 +562,8 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
         Guid PaymentId,
         Guid CustomerUserId,
         Guid AccountId,
-        string PayId);
+        string PayId,
+        Guid? OtherAccountId);
 
     private sealed record Captured<T>(
         bool Succeeded,

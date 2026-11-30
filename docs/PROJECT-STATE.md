@@ -1,5 +1,33 @@
 # FUA Pay — projektový stav a plán
 
+> **Aktuální checkpoint – 30. 11. 2026, společný stabilizační kandidát.** Závazná pravidla: [AGENTS.md](../AGENTS.md). Zdroj důkazů: [audit #108](https://github.com/rouhajan/fua-pay/issues/108). Správce povolil izolovaný vývoj, draft PR a CI, nikoli merge, produkční přístup ani nasazení. Jediný výsledný kandidát pro společnou revizi je [#124](https://github.com/rouhajan/fua-pay/pull/124), připravený proti main. GitHub main `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; identita běžící produkce a lokálního worktree UNKNOWN.
+
+| Oblast | Doložený stav |
+| --- | --- |
+| #104/#106/#107/#113 | [#118](https://github.com/rouhajan/fua-pay/pull/118) `be5f1297cad10ad92a06408820986895b518d7a4`, 1257 web + 343 DB na PG16.15 i 18.4 GREEN. |
+| #105 | [#119](https://github.com/rouhajan/fua-pay/pull/119) `3a9653d04d5995fe81cf65bbc62a5897755e09de`, 1259 web + 345 DB na obou PG GREEN. |
+| #110 | [#120](https://github.com/rouhajan/fua-pay/pull/120) `8ad37cc8859fbd9a23acfe96b25831f25196244d`, 1257 web + 347 DB na obou PG GREEN. |
+| P2 host/log | [#121](https://github.com/rouhajan/fua-pay/pull/121) `17f89bb53b905a2dede28777cf896899c921027c`, 1266 web + 343 DB na obou PG GREEN. |
+| #109 | [#122](https://github.com/rouhajan/fua-pay/pull/122) `75a9b7eacf6d0c6ae86087d8cb6f6c1ecbd0b391`, 1274 web + 393 DB na obou PG GREEN. [Caller inventory](https://github.com/rouhajan/fua-pay/issues/109#issuecomment-7279532477) dokončen. |
+| Společná integrace | [#123](https://github.com/rouhajan/fua-pay/pull/123) `5d500a2f0c92ff8a117918d23f854aac6db6e01f`, 1286 web + 399 DB na obou PG [GREEN](https://github.com/rouhajan/fua-pay/actions/runs/46409967461). |
+| #111 + společný kód | `609c35374cc4ed9c8fde5f42d27cb113a167049b`, [CI](https://github.com/rouhajan/fua-pay/actions/runs/46425803613) 1294 web + 427 DB = 1721/1721 na každé PG16.15 i 18.4, nula fail/skip. Migrace, Release, publish, NuGet (0 známých), CodeQL (3 analýzy) PASS; CodeQL úspěch není důkaz nulových alertů. #111 konzervativní rozsah A: [provozní pravidla](features/payment-returns.md#111--uchování-ověřené-odpovědi-refundu-stabilizační-kandidát), žádná nová automatická finanční obnova. |
+| Kontrola migrací | [#126](https://github.com/rouhajan/fua-pay/pull/126) uzavřen bez merge, [canary](https://github.com/rouhajan/fua-pay/actions/runs/46427832945) 6 přesných scénářů na každé PG. Původní main s naplněnou syntetickou DB → 3 migrace → replay, porovnání nenulových údajů 8 tabulek, old/new read, zápis atestace a zachování při starém diagnostickém update. Neprokazuje plnou finanční kompatibilitu starých workerů ani obnovitelnost živé DB. |
+| Revize společného zdroje | Porovnání přesných Git stromů main vs `609c3537`: 98 změněných cest, žádné smazané soubory, 15 commitů, žádná přímá změna Credits/Jobs/Access/Notifications/Receipts ani zákaznických/management stránek. Identita otestovaného merge stromu shodná s head. Překryvy dílčích kandidátů zkontrolovány v kritických cestách; zachované názvy testů v překrývajících se souborech. Jde o kontrolu zdroje a CI, ne o nezávislou druhou implementační autoritu ani úplnou novou řádkovou revizi všech 98 souborů. |
+| Uchování artefaktu | Následující commit pouze dokumentace + CI: po úspěšných kontrolách v PG16 jobu uložení přesného release archivu, obou SQL artefaktů, SHA256SUMS a source.txt. Retence 30 dní, bez release/deploy. Nové CI a kontrola skutečného uloženého artefaktu ještě otevřeny. |
+
+## Zbývající etapy
+
+1. Ověřit nové CI přesného společného draftu proti main a uložený artifact (identita, checksumy, migrace, release verify). Zkontrolovat případné bezpečnostní alerty; nezaměňovat úspěšnou analýzu za nulové nálezy. Samostatná akceptace změn správcem; původní dílčí drafty zachovat.
+2. F4: soukromé porovnání účetních hodnot s říjnovým referenčním výkazem, potvrdit skutečné přiřazení zdroje tisku a nejstarší historii kreditu. Bez publikace osobních či finančních údajů do GitHubu.
+3. Izolovaný staging: ověřit identitu a izolaci prostředí, použít přesně uchovaný build a jeho SQL, samostatně schválené testy platby, refundu, dokladů, kreditů, ZIP/XLSX a kapacity/úklidu; FUA Print odděleně bez přesměrování živého tisku. Záloha, ověřená obnova, read-only produkční preflight a explicitní produkční GO jsou samostatné podmínky.
+4. Žádné automatické vracení DB migrací. Starší binární verze je pouze omezeně schématicky kompatibilní; nesmí automaticky zpracovávat novou bankovní evidenci, kterou nezná. Návratový plán musí zachovat finanční historii, zastavit nebezpečné mutace a počítat s roll-forward.
+
+---
+
+## Historické checkpointy
+
+> **Aktuální checkpoint – konsolidace vývoje 29. 11. 2026.** Správce schválil samostatnou práci na existujících nálezech, testovacích commitech, draft PR a CI, bez merge do main a bez produkčního nasazení. Výchozí main `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; #114 `ee1e9ef05cad6ed695a1303462077875d25c218f`; #116 `e4aabfc263682537db027aed1f45f99d43a3b258` (CI GREEN, viz [ověření](https://github.com/rouhajan/fua-pay/pull/116#issuecomment-7255860062)). Společný vývojový draft obsahuje přesné schválené zdroje #114 a #116; plné CI nově na PG16.15 i PG18.4. Výsledek společného CI dosud neověřen. F4, staging a produkční GO zůstávají otevřené. #109 C26C-G3 GREEN (88/88) je uchován v soukromém archivu `cffcdc7176b66313c2454d7855cb201451b181db`, [checkpoint](https://github.com/rouhajan/fua-pay/issues/109#issuecomment-7257763144); zbývající podmínky #109 HOLD, nejsou součástí tohoto draftu. #105, #110, #111 a zbývající P2 otevřené. Předchozí stav níže je historická evidence, nikoliv aktuální status CI. Nezavádět další lokální worktrees nebo ruční testovací balíčky bez nutnosti. Produkční identita UNKNOWN, žádné nasazení.
+
 > **Checkpoint 29. 11. 2026 — kontinuita zdrojů, #116 CI HOLD a #109 C26C HOLD.** Závazná pravidla: [AGENTS.md](../AGENTS.md). Detailní důkazy a rozhodnutí: [audit #108](https://github.com/rouhajan/fua-pay/issues/108), [aktuální checkpoint kontinuity](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7255509141). Před prací vždy ověř aktuální GitHub, příslušné issue a přesný kandidát; živý stav nelze odvodit z názvu větve nebo starého checkpointu.
 
 Správce FUA TUL schvaluje rozsah změn a samostatné produkční GO. Codex implementuje a testuje, ChatGPT nezávisle reviduje skutečný zdroj a důkazy; žádná AI nenahrazuje provozní přejímku správce. Rozlišujeme `VERIFIED-SOURCE`, `TESTED`, `OPERATOR-REPORTED`, `LIVE-VERIFIED` a `UNKNOWN`. Testovací důkazy z archivu nejsou nový běh testů. Přerušení nástroje není potvrzením dokončené práce.
