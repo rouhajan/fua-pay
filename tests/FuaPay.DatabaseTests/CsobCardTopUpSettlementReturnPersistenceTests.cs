@@ -373,6 +373,27 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
                     TestTime.AddMinutes(-7), "Synthetic independent credit");
                 break;
             case null:
+                // A successfully settled top-up has its canonical original
+                // credit. A low available balance is the result of spending,
+                // not an incorrect original top-up amount.
+                account.Credit(
+                    payment.Id, payment.Amount, TestTime.AddMinutes(-8),
+                    "Test CSOB top-up");
+                if (creditMinorUnits < payment.Amount.MinorUnits)
+                {
+                    account.Debit(
+                        Guid.NewGuid(),
+                        new Money(payment.Amount.MinorUnits - creditMinorUnits),
+                        TestTime.AddMinutes(-7), "Prior synthetic spend");
+                }
+                else if (creditMinorUnits > payment.Amount.MinorUnits)
+                {
+                    account.Credit(
+                        Guid.NewGuid(),
+                        new Money(creditMinorUnits - payment.Amount.MinorUnits),
+                        TestTime.AddMinutes(-7), "Independent synthetic credit");
+                }
+                break;
             case "missing":
                 account.Credit(
                     Guid.NewGuid(), new Money(creditMinorUnits),
