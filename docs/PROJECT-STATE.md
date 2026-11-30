@@ -1,5 +1,24 @@
 # FUA Pay — projektový stav a plán
 
+> **Aktuální checkpoint – 30. 11. 2026: závěr izolované stabilizační revize, HOLD před stagingem.** Pravidla: [AGENTS.md](../AGENTS.md). Zdroj důkazů: [audit #108](https://github.com/rouhajan/fua-pay/issues/108). Vlastník povolil izolovaný vývoj, draft PR a CI, ne merge, přístup do produkce ani nasazení. Větev `candidate/stabilization-final-review` obsahuje přesný kumulativní zdroj #129 plus tuto stavovou dokumentaci; finální common CI a samostatné schválení vlastníkem teprve následují. Main `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; živá produkce a lokální worktree UNKNOWN.
+
+| Oblast | Doložený stav |
+| --- | --- |
+| Původní stabilizace #104/#105/#106/#107/#109/#110/#111/#113 a P2 | [#124](https://github.com/rouhajan/fua-pay/pull/124), `15cf89eb6ec3f877cf94303e864a53ba05ce9d73`, [CI](https://github.com/rouhajan/fua-pay/actions/runs/46428493471) 1294 web +427 DB na každé PG16.15/18.4; zachován jako původní checkpoint. #111 konzervativní A, žádná nová automatická finanční obnova. |
+| R1/R2, překryvy a regresní důkazy | [R1](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7281004095), [R2](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7283130678). Kontrolované původní testy a kritické invariants zachovány; úplná nezávislá řádková revize všech souborů není prokázána. |
+| Návaznost účetního exportu #107/#109 | [#128](https://github.com/rouhajan/fua-pay/pull/128) `a202e4763fd594ad918a643d7aed717a6a872e1f`: [RED](https://github.com/rouhajan/fua-pay/issues/107#issuecomment-7283988461), [GREEN](https://github.com/rouhajan/fua-pay/issues/107#issuecomment-7285401844). Jedna minimální read-model oprava, žádná finanční mutace; 1294 web +429 DB na obou PG. |
+| Refund + tisk | [#129](https://github.com/rouhajan/fua-pay/pull/129) `6703d08c0bf2eff1a006fbc8b5d39a45ce4f9c5f`, [CI](https://github.com/rouhajan/fua-pay/actions/runs/46467054584): 1294 web +434 DB =1728 PASS na každé PG16.15/18.4, nula fail/skip, build/migrace/NuGet/publish/archiv PASS. Pět nových kombinovaných scénářů, pouze testy. Tested merge `340f3ce55a3302b90b03d614c121a6489e288b9f` bez rozdílu souborů proti head. Nejde o fyzický tisk ani živý bankovní test. |
+| Artefakty a migrace | #129 [artefakt 15402616601](https://github.com/rouhajan/fua-pay/actions/runs/46467054584/artifacts/15402616601), expirace 30. 12. 2026; listing a build log ověřen, nikoli nová nezávislá obnova. Tři SQL migrace a jejich checksumy nezměněny od #124. Starší syntetický upgrade #126 a restore #127 pro původní build GREEN, nikoli živá záloha/restore. Nový finální artefakt identifikovat a ověřit po common CI. |
+| Bezpečnost | CodeQL všechny tři analýzy pro #129 úspěšně dokončeny; konkrétní alerty UNKNOWN. |
+
+**Další přesný krok:** po vytvoření souhrnného draftu proti main ověřit common CI, identitu výsledného stromu a artefaktu; nezávislá kontrola uloženého artefaktu v izolované syntetické DB. Neotevírat další hypotetické opravy. Vlastník rozhodne o přijetí změn a známých provozních omezení. Bez dalšího svolení žádné staging/produkční nasazení.
+
+**Otevřené provozní podmínky:** skutečné CodeQL alerty, F4 soukromé porovnání říjnového účetního výkazu (PrintSourceId, nejstarší historie), aktuální live fingerprint/role/ACL/izolace S0, reprezentativní staging včetně kapacity a úklidu, skutečná ověřená obnova zálohy, oddělená bankovní a fyzická Print přejímka, monitoring/recheck #104/#105 a historické/externí otázky #105/#110/#111. Žádné automatické SQL downgrade nebo spuštění starých workerů proti nové evidenci. Detailní klasifikace v R1/R2 a #108. Nezaměňovat syntetické důkazy za provozní autoritu, neukládat citlivá data do veřejného repo.
+
+---
+
+## Předchozí stabilizační checkpoint (historická evidence)
+
 > **Aktuální checkpoint – 30. 11. 2026, společný stabilizační kandidát.** Závazná pravidla: [AGENTS.md](../AGENTS.md). Zdroj důkazů: [audit #108](https://github.com/rouhajan/fua-pay/issues/108). Správce povolil izolovaný vývoj, draft PR a CI, nikoli merge, produkční přístup ani nasazení. Jediný výsledný kandidát pro společnou revizi je [#124](https://github.com/rouhajan/fua-pay/pull/124), připravený proti main. GitHub main `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; identita běžící produkce a lokálního worktree UNKNOWN.
 
 | Oblast | Doložený stav |
