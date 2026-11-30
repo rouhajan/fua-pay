@@ -1,0 +1,210 @@
+name: Stored package and synthetic restore canary (audit only)
+
+on:
+  pull_request:
+    branches:
+      - candidate/stabilization-final-review
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-stored-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.15
+        env:
+          POSTGRES_PASSWORD: ci-admin-not-secret
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      FUA_PAY_DATABASE_TESTS_ALLOWED: "1"
+      ConnectionStrings__FuaPay: "Host=127.0.0.1;Port=5432;Database=fuapay_audit_upgrade_ci;Username=fuapay_deployer;Password=ci-deployer-not-secret;Pooling=false"
+      Database__ApplyMigrationsOnStart: "false"
+      Receipts__RegularFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      Receipts__BoldFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGDATABASE: fuapay_audit_upgrade_ci
+      PGUSER: fuapay_deployer
+      PGPASSWORD: ci-deployer-not-secret
+      PGSSLMODE: disable
+      SOURCE_SHA: "1ea4c5b8d43f2a4573b7af8ef44370296ad54699"
+      FIXTURE_SHA: "790b27a3a2e084e893d8ea0b1c0ca5d954aaddb9"
+      ARTIFACT_ID: "15403527004"
+      ARTIFACT_RUN: "46470977101"
+      ARTIFACT_SHA256: "0afb2b3efb02e5a2b44bc09581dce301e63fb2d071d1988d442232b01b4cfc43"
+
+    steps:
+      - name: Checkout pinned source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download original stored artifact and strictly verify bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SOURCE_SHA:src/FuaPay.Web")" = "$(git rev-parse HEAD:src/FuaPay.Web)"
+          test "$(git diff --name-only "$SOURCE_SHA" HEAD)" = ".github/workflows/package-restore-canary.yml"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
+          python3 - "$RUNNER_TEMP/artifact.json" <<'PY'
+          import json, os, sys
+          a=json.load(open(sys.argv[1]))
+          assert a["id"] == int(os.environ["ARTIFACT_ID"])
+          assert a["workflow_run"]["id"] == int(os.environ["ARTIFACT_RUN"])
+          assert a["workflow_run"]["head_sha"] == os.environ["SOURCE_SHA"]
+          assert a["digest"] == "sha256:"+os.environ["ARTIFACT_SHA256"] and not a["expired"]
+          print("PASS: stored artifact identity")
+          PY
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/package.zip"
+          printf '%s  %s\n' "$ARTIFACT_SHA256" "$RUNNER_TEMP/package.zip" | sha256sum --check
+          mkdir "$RUNNER_TEMP/package"
+          python3 - "$RUNNER_TEMP/package.zip" "$RUNNER_TEMP/package" <<'PY'
+          import pathlib, shutil, sys, zipfile
+          expected={"fuapay-linux-x64.tar.gz","fuapay-migrations.sql","fuapay-migrations.execution.sql","SHA256SUMS","source.txt"}
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert len(z.infolist()) == len(expected) and set(z.namelist()) == expected
+              assert z.testzip() is None
+              for name in sorted(expected):
+                  with z.open(name) as src, open(pathlib.Path(sys.argv[2])/name,"xb") as dst:
+                      shutil.copyfileobj(src,dst)
+          print("PASS: ZIP CRC and exact five-file inventory")
+          PY
+          cd "$RUNNER_TEMP/package"
+          cat > expected-sums <<'SUMS'
+          15ee61254e20af6dae32856346dd0cd16b755cb00191a3dc949fd6c3b9ba229d  fuapay-linux-x64.tar.gz
+          8d859807fed69bb6846d58afc01489daad5bfd6b4536c0e88b54b5690a6bf524  fuapay-migrations.sql
+          7262620d2e4817b95a9eaa5902f95ab06089ca03f63a9288ad23191bd4e17a44  fuapay-migrations.execution.sql
+          SUMS
+          cmp SHA256SUMS expected-sums
+          sha256sum --check expected-sums
+          grep -Fx 'tested_commit=f3f5f9a224aacc9c9e32a852716fa76e5ae9e7b3' source.txt
+          grep -Fx 'source_tree=ee5ba1bb3000bbd59ca20ef3a81782ca5f70e06d' source.txt
+          grep -Fx 'application_tree=24caa442ded1ab820a3cd4222230bb691785412c' source.txt
+          grep -Fx 'status=TEST_ONLY_NO_DEPLOYMENT' source.txt
+          echo "PASS: exact archived payload and source manifest"
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: "10.0.403"
+
+      - name: Verify canonical package and build synthetic fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/package"
+          for file in LegacySchemaUpgradeCanaryTests.cs CandidateSchemaUpgradeCanaryTests.cs; do
+            git show "$FIXTURE_SHA:audit/upgrade-canary/$file" > "tests/FuaPay.DatabaseTests/$file"
+          done
+          test "$(git hash-object tests/FuaPay.DatabaseTests/LegacySchemaUpgradeCanaryTests.cs)" = c5ea86b4f86b99f8572a1abc80ccdd84258b6257
+          test "$(git hash-object tests/FuaPay.DatabaseTests/CandidateSchemaUpgradeCanaryTests.cs)" = f0659e5f89fe8339c28abf6f5e51a29f7262645a
+          git show "$FIXTURE_SHA:audit/upgrade-canary/snapshot.sql" > "$RUNNER_TEMP/snapshot.sql"
+          test "$(git hash-object "$RUNNER_TEMP/snapshot.sql")" = 6b84c6447b7026ea53e3c4a50149f015ad553c4d
+          dotnet restore FuaPay.slnx --locked-mode
+          dotnet build FuaPay.slnx --configuration Release --no-restore
+          dotnet run --project tools/FuaPay.DeploymentArtifacts/FuaPay.DeploymentArtifacts.csproj --configuration Release --no-build -- release verify --archive "$bundle/fuapay-linux-x64.tar.gz"
+          dotnet run --project tools/FuaPay.DeploymentArtifacts/FuaPay.DeploymentArtifacts.csproj --configuration Release --no-build -- migrations verify --original "$bundle/fuapay-migrations.sql" --execution "$bundle/fuapay-migrations.execution.sql" --role fuapay_migrator
+
+      - name: Restore synthetic financial database into a second isolated database
+        shell: bash
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$POSTGRES_CONTAINER" psql --username=postgres --dbname=postgres --set=ON_ERROR_STOP=1 --command="CREATE ROLE fuapay_migrator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; CREATE ROLE fuapay_deployer LOGIN PASSWORD 'ci-deployer-not-secret' NOSUPERUSER NOCREATEDB NOCREATEROLE; GRANT fuapay_migrator TO fuapay_deployer; CREATE ROLE fuapay_audit_reader LOGIN PASSWORD 'ci-reader-not-secret' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+          for database in fuapay_audit_upgrade_ci fuapay_audit_restored_ci; do
+            docker exec "$POSTGRES_CONTAINER" psql --username=postgres --dbname=postgres --set=ON_ERROR_STOP=1 --command="CREATE DATABASE $database OWNER fuapay_migrator;"
+          done
+          psql_args=(-X -v ON_ERROR_STOP=1)
+          test "$(psql "${psql_args[@]}" -Atc "SELECT current_database() || '|' || current_user || '|' || inet_server_port()")" = "fuapay_audit_upgrade_ci|fuapay_deployer|5432"
+          psql "${psql_args[@]}" -f "$RUNNER_TEMP/package/fuapay-migrations.execution.sql" > "$RUNNER_TEMP/migration.log"
+          test_case() {
+            local case_name="$1" label="$2"
+            dotnet test tests/FuaPay.DatabaseTests/FuaPay.DatabaseTests.csproj --configuration Release --no-build --no-restore --filter "FullyQualifiedName=FuaPay.DatabaseTests.$case_name" --results-directory "$RUNNER_TEMP" --logger "trx;LogFileName=$label.trx"
+            python3 - "$RUNNER_TEMP/$label.trx" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          c=ET.parse(sys.argv[1]).getroot().find(".//{*}Counters")
+          assert c is not None and all(c.get(k)==v for k,v in {"total":"1","executed":"1","passed":"1","failed":"0"}.items())
+          print("PASS: exact synthetic fixture test")
+          PY
+          }
+          test_case LegacySchemaUpgradeCanaryTests.SeedLegacyRows seed
+          test_case CandidateSchemaUpgradeCanaryTests.RecordSyntheticEvidenceOnLegacyAttempt evidence
+          psql "${psql_args[@]}" -At -f "$RUNNER_TEMP/snapshot.sql" > "$RUNNER_TEMP/source.json"
+          pg_dump --format=custom --no-owner --no-privileges --file="$RUNNER_TEMP/synthetic.dump"
+          pg_restore --list "$RUNNER_TEMP/synthetic.dump" > "$RUNNER_TEMP/dump-contents.txt"
+          test -s "$RUNNER_TEMP/dump-contents.txt"
+          test "$(PGDATABASE=fuapay_audit_restored_ci psql "${psql_args[@]}" -Atc 'SELECT current_database()')" = fuapay_audit_restored_ci
+          pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --role=fuapay_migrator --dbname=fuapay_audit_restored_ci "$RUNNER_TEMP/synthetic.dump"
+          PGDATABASE=fuapay_audit_restored_ci psql "${psql_args[@]}" -At -f "$RUNNER_TEMP/snapshot.sql" > "$RUNNER_TEMP/restored.json"
+          cmp "$RUNNER_TEMP/source.json" "$RUNNER_TEMP/restored.json"
+          psql "${psql_args[@]}" -Atc 'SELECT "MigrationId","ProductVersion" FROM app.__ef_migrations_history ORDER BY "MigrationId"' > "$RUNNER_TEMP/source-history"
+          PGDATABASE=fuapay_audit_restored_ci psql "${psql_args[@]}" -Atc 'SELECT "MigrationId","ProductVersion" FROM app.__ef_migrations_history ORDER BY "MigrationId"' > "$RUNNER_TEMP/restored-history"
+          cmp "$RUNNER_TEMP/source-history" "$RUNNER_TEMP/restored-history"
+          PGDATABASE=fuapay_audit_restored_ci psql "${psql_args[@]}" -c "SET ROLE fuapay_migrator; GRANT CONNECT ON DATABASE fuapay_audit_restored_ci TO fuapay_audit_reader; GRANT USAGE ON SCHEMA payments, credits TO fuapay_audit_reader; GRANT SELECT ON ALL TABLES IN SCHEMA payments, credits TO fuapay_audit_reader;"
+          echo "PASS: restored synthetic financial data, evidence, holds and migration history exactly match"
+
+      - name: Start exact stored executable against restored read-only database
+        shell: bash
+        run: |
+          set -euo pipefail
+          release="$RUNNER_TEMP/exact-stored-release"
+          mkdir "$release" "$RUNNER_TEMP/canary-home" "$RUNNER_TEMP/canary-keys"
+          chmod 700 "$RUNNER_TEMP/canary-home" "$RUNNER_TEMP/canary-keys"
+          tar --extract --gzip --preserve-permissions --no-same-owner --file="$RUNNER_TEMP/package/fuapay-linux-x64.tar.gz" --directory="$release"
+          test -x "$release/FuaPay.Web"
+          export PGDATABASE=fuapay_audit_restored_ci
+          test "$(PGUSER=fuapay_audit_reader PGPASSWORD=ci-reader-not-secret psql -X -v ON_ERROR_STOP=1 -Atc "SELECT current_database() || '|' || current_user")" = "fuapay_audit_restored_ci|fuapay_audit_reader"
+          test "$(PGUSER=fuapay_audit_reader PGPASSWORD=ci-reader-not-secret psql -X -v ON_ERROR_STOP=1 -Atc "SELECT has_table_privilege(current_user,'payments.payments','INSERT,UPDATE,DELETE')")" = f
+          (
+            cd "$release"
+            exec env -i PATH="$PATH" HOME="$RUNNER_TEMP/canary-home" \
+              ASPNETCORE_ENVIRONMENT=Staging DOTNET_ENVIRONMENT=Staging ASPNETCORE_URLS=http://127.0.0.1:5081 \
+              AllowedHosts="localhost;127.0.0.1" \
+              ConnectionStrings__FuaPay="Host=127.0.0.1;Port=5432;Database=fuapay_audit_restored_ci;Username=fuapay_audit_reader;Password=ci-reader-not-secret;Pooling=false;Options=-c default_transaction_read_only=on" \
+              Database__ApplyMigrationsOnStart=false DataProtection__KeyRingPath="$RUNNER_TEMP/canary-keys" \
+              StagingTestMode__Enabled=false DevelopmentSignIn__Enabled=false DevelopmentData__Enabled=false \
+              DevelopmentData__ResetOnStart=false Entra__Enabled=false Payments__Provider=None Csob__Enabled=false \
+              PrintPayments__Enabled=false PrintCredentials__Enabled=false Receipts__Enabled=false \
+              ./FuaPay.Web
+          ) > "$RUNNER_TEMP/runtime.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          ready=false
+          for i in $(seq 1 30); do
+            if ! kill -0 "$pid" 2>/dev/null; then cat "$RUNNER_TEMP/runtime.log"; exit 1; fi
+            if curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:5081/health/ready > "$RUNNER_TEMP/ready.json"; then ready=true; break; fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then cat "$RUNNER_TEMP/runtime.log"; exit 1; fi
+          curl --noproxy '*' --fail --silent --max-time 5 http://127.0.0.1:5081/health/live > "$RUNNER_TEMP/live.json"
+          curl --noproxy '*' --fail --silent --max-time 5 http://127.0.0.1:5081/health/workers/csob-reconciliation > "$RUNNER_TEMP/worker.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          for name,expected in [("ready","Healthy"),("live","Healthy"),("worker","Disabled")]:
+              assert json.loads((root/(name+".json")).read_text())["status"]==expected
+              print("PASS: packaged executable",name,expected)
+          PY
+          kill "$pid"
+          wait "$pid" || true
+          trap - EXIT
+          psql -X -v ON_ERROR_STOP=1 -At -f "$RUNNER_TEMP/snapshot.sql" > "$RUNNER_TEMP/after-runtime.json"
+          cmp "$RUNNER_TEMP/restored.json" "$RUNNER_TEMP/after-runtime.json"
+          echo "PASS: packaged runtime left restored synthetic financial data unchanged"
+          echo "CI synthetic restore only; real TUL backup, configuration, bank and staging remain unverified"
