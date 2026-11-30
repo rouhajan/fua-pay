@@ -177,6 +177,10 @@ public sealed class FuaPayHostingConfigurationTests
     [InlineData("")]
     [InlineData("*")]
     [InlineData("+")]
+    [InlineData("0.0.0.0")]
+    [InlineData("[::]")]
+    [InlineData("fuapay.example.test; 0.0.0.0")]
+    [InlineData("[::]; fuapay.example.test")]
     public void ValidateForEnvironment_ProductionWithUnsafeAllowedHosts_Throws(
         string? allowedHosts)
     {
