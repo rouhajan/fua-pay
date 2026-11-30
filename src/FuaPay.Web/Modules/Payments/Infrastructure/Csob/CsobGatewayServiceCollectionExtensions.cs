@@ -76,6 +76,10 @@ public static class CsobGatewayServiceCollectionExtensions
         services.AddScoped<ICsobExpiryCorrectionGuard>(
             provider => provider.GetRequiredService<
                 EfCsobPaymentRecoveryRepository>());
+        services.AddScoped<EfCsobPaidEvidenceStore>();
+        services.AddScoped<ICsobPaidEvidenceStore>(provider => provider.GetRequiredService<EfCsobPaidEvidenceStore>());
+        services.AddScoped<ICsobPaymentMutationFence, EfCsobPaymentMutationFence>();
+        services.AddScoped<ICsobPaymentCommitReader, EfCsobPaymentCommitReader>();
         services.TryAddSingleton<CsobPaymentReconciliationHealth>();
 
         if (!configuration.Enabled)
@@ -105,6 +109,7 @@ public static class CsobGatewayServiceCollectionExtensions
                 provider => provider.GetRequiredService<
                     CsobPaymentProviderInitiator>());
         }
+        services.AddScoped<ICsobClaimedPaymentSettlement>(provider => provider.GetRequiredService<PaymentSettlementService>());
         services.AddScoped<CsobPaymentReconciliationService>();
         services.AddScoped<ICsobPaymentReconciliationService>(
             provider => provider.GetRequiredService<
@@ -151,7 +156,8 @@ public static class CsobGatewayServiceCollectionExtensions
                 () => new HttpClientHandler
                 {
                     AllowAutoRedirect = false
-                });
+                })
+            .AddTypedClient<ICsobVerifiedStatusClient, CsobGatewayClient>();
 
         return services;
     }

@@ -1441,13 +1441,231 @@ public sealed class CsobGatewayClientTests
         Assert.Empty(signature.VerifiedTexts);
     }
 
+    [Theory]
+    [InlineData(7)]
+    [InlineData(8)]
+    public async Task GetVerifiedStatusAsync_CapturesSignedPaidObservationAndExactTimes(int status)
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        var receivedAt = CurrentTime.AddSeconds(2);
+        var verifiedAt = CurrentTime.AddSeconds(3);
+        var handler = SignedStatusHandler(crypto.SignGateway, paymentStatus: status);
+        var client = CreateClient(
+            handler, crypto.Signature,
+            timeProvider: new SequenceTimeProvider(CurrentTime, receivedAt, verifiedAt));
+
+        var observation = await client.GetVerifiedStatusAsync("testpayid001");
+
+        Assert.Equal("testpayid001", observation.ProviderReference);
+        Assert.Equal(0, observation.ResultCode);
+        Assert.Equal(status, observation.PaymentStatus);
+        Assert.Equal("20260701120001", observation.ResponseDttm);
+        Assert.Equal(CurrentTime, observation.RequestStartedAt);
+        Assert.Equal(receivedAt, observation.ResponseReceivedAt);
+        Assert.Equal(verifiedAt, observation.VerifiedAt);
+        var expectedIdentity = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            "csob\nv1.9\nhttps://iapi.iplatebnibrana.csob.cz/\nM1MIPS0000")));
+        Assert.Equal(expectedIdentity, observation.GatewayIdentity);
+        Assert.Equal(crypto.GatewayKeyFingerprint, observation.GatewayKeyFingerprint);
+
+        var paid = Assert.IsType<CsobVerifiedPaidStatus>(observation.GetPaidEvidence());
+        Assert.Equal(
+            new CsobVerifiedPaidStatus(
+                "testpayid001", (CsobPaidStatus)status, "20260701120001", CurrentTime, receivedAt,
+                verifiedAt, expectedIdentity, crypto.GatewayKeyFingerprint),
+            paid);
+        Assert.Equal(1, handler.RequestCount);
+        Assert.Equal(HttpMethod.Get, handler.Request?.Method);
+    }
+
+    [Theory]
+    [InlineData(0, 6)]
+    [InlineData(130, 6)]
+    [InlineData(0, 9)]
+    [InlineData(0, 10)]
+    [InlineData(150, 8)]
+    public async Task GetVerifiedStatusAsync_CapturesNonPaidStatusWithoutPaidEvidence(int code, int status)
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        var handler = SignedStatusHandler(crypto.SignGateway, resultCode: code, paymentStatus: status);
+        var client = CreateClient(handler, crypto.Signature);
+
+        var observation = await client.GetVerifiedStatusAsync("testpayid001");
+
+        Assert.Equal(code, observation.ResultCode);
+        Assert.Equal(status, observation.PaymentStatus);
+        Assert.Equal("testpayid001", observation.ProviderReference);
+        Assert.Equal("20260701120001", observation.ResponseDttm);
+        Assert.Equal(crypto.GatewayKeyFingerprint, observation.GatewayKeyFingerprint);
+        Assert.Null(observation.GetPaidEvidence());
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("tampered", "podpis")]
+    [InlineData("other-payid", "jiné platbě")]
+    [InlineData("stale", "časové okno")]
+    [InlineData("future", "časové okno")]
+    [InlineData("non-success-http", "nebylo úspěšně")]
+    public async Task GetVerifiedStatusAsync_RejectsUntrustedEvidence(string failure, string diagnostic)
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        var handler = SignedStatusHandler(
+            text => crypto.SignGateway(failure == "tampered" ? text + "|changed" : text),
+            payId: failure == "other-payid" ? "othertestpayid" : "testpayid001",
+            dttm: failure switch
+            {
+                "stale" => "20260701115459",
+                "future" => "20260701120501",
+                _ => "20260701120001"
+            },
+            httpStatus: failure == "non-success-http" ? HttpStatusCode.Unauthorized : HttpStatusCode.OK);
+        var client = CreateClient(handler, crypto.Signature);
+
+        var error = await Assert.ThrowsAsync<CsobGatewayException>(
+            () => client.GetVerifiedStatusAsync("testpayid001"));
+
+        Assert.Contains(diagnostic, error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task GetVerifiedStatusAsync_RejectsBackwardClockAfterReceivingResponse()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        var handler = SignedStatusHandler(crypto.SignGateway);
+        var client = CreateClient(
+            handler, crypto.Signature,
+            timeProvider: new SequenceTimeProvider(CurrentTime, CurrentTime.AddSeconds(2), CurrentTime.AddSeconds(1)));
+
+        var error = await Assert.ThrowsAsync<CsobGatewayException>(
+            () => client.GetVerifiedStatusAsync("testpayid001"));
+
+        Assert.Contains("nejsou v pořadí", error.Message, StringComparison.Ordinal);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task GetVerifiedStatusAsync_RequiresRealVerifierWhileOrdinaryStatusKeepsItsContract()
+    {
+        var handler = SignedStatusHandler(_ => "test-verifier-placeholder");
+        var client = CreateClient(handler, new RecordingSignature { VerificationResult = true });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.GetVerifiedStatusAsync("testpayid001"));
+        Assert.Equal(0, handler.RequestCount);
+
+        var status = await client.GetStatusAsync("testpayid001");
+
+        Assert.Equal(new CsobPaymentStatusResult("testpayid001", 0, "OK", 7, null, null), status);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task GetVerifiedStatusAsync_RejectsMismatchedHttpClientEnvironmentBeforeRequest()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        var handler = SignedStatusHandler(crypto.SignGateway);
+        using var httpClient = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("https://other-gateway.invalid/")
+        };
+        var client = new CsobGatewayClient(
+            httpClient, crypto.Configuration, new CsobGatewayAvailability(true),
+            crypto.Signature, new FixedTimeProvider(CurrentTime));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.GetVerifiedStatusAsync("testpayid001"));
+        Assert.Equal(0, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task GetVerifiedStatusAsync_FingerprintsTheImportedKeyAfterPemRotation()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        using var rotatedKey = RSA.Create(2048);
+        File.WriteAllText(crypto.Configuration.GatewayPublicKeyPath, rotatedKey.ExportSubjectPublicKeyInfoPem());
+        using var rotatedVerifier = new CsobGatewaySignature(crypto.Configuration);
+        var originalClient = CreateClient(SignedStatusHandler(crypto.SignGateway), crypto.Signature);
+        var rotatedClient = CreateClient(
+            SignedStatusHandler(text => Convert.ToBase64String(rotatedKey.SignData(
+                Encoding.UTF8.GetBytes(text), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))),
+            rotatedVerifier);
+
+        var originalObservation = await originalClient.GetVerifiedStatusAsync("testpayid001");
+        var rotatedObservation = await rotatedClient.GetVerifiedStatusAsync("testpayid001");
+
+        Assert.Equal(crypto.GatewayKeyFingerprint, originalObservation.GatewayKeyFingerprint);
+        Assert.Equal(
+            Convert.ToHexStringLower(SHA256.HashData(rotatedKey.ExportSubjectPublicKeyInfo())),
+            rotatedObservation.GatewayKeyFingerprint);
+        Assert.NotEqual(originalObservation.GatewayKeyFingerprint, rotatedObservation.GatewayKeyFingerprint);
+        Assert.Equal(originalObservation.GatewayIdentity, rotatedObservation.GatewayIdentity);
+        var wrongKeyClient = CreateClient(SignedStatusHandler(crypto.SignGateway), rotatedVerifier);
+        await Assert.ThrowsAsync<CsobGatewayException>(() => wrongKeyClient.GetVerifiedStatusAsync("testpayid001"));
+    }
+
+    [Fact]
+    public async Task GetVerifiedStatusAsync_ConfigurationIdentityBindsMerchantAndApiEnvironment()
+    {
+        using var crypto = new CryptographicGatewayFixture();
+        var clients = new[]
+        {
+            CreateClient(SignedStatusHandler(crypto.SignGateway), crypto.Signature, configuration: crypto.Configuration),
+            CreateClient(SignedStatusHandler(crypto.SignGateway), crypto.Signature,
+                configuration: crypto.Configuration with { MerchantId = "M1MIPS0001" }),
+            CreateClient(SignedStatusHandler(crypto.SignGateway), crypto.Signature,
+                configuration: crypto.Configuration with { ApiBaseUri = CsobGatewayConfiguration.ProductionApiBaseUri })
+        };
+
+        var observations = await Task.WhenAll(clients.Select(client => client.GetVerifiedStatusAsync("testpayid001")));
+
+        Assert.Equal(3, observations.Select(item => item.GatewayIdentity).Distinct().Count());
+        Assert.All(observations, item => Assert.Equal(crypto.GatewayKeyFingerprint, item.GatewayKeyFingerprint));
+    }
+
+    private static RecordingHandler SignedStatusHandler(
+        Func<string, string> sign,
+        string payId = "testpayid001",
+        string dttm = "20260701120001",
+        int resultCode = 0,
+        int paymentStatus = 7,
+        HttpStatusCode httpStatus = HttpStatusCode.OK)
+    {
+        var signed = FormattableString.Invariant($"{payId}|{dttm}|{resultCode}|OK|{paymentStatus}");
+        return new RecordingHandler(new HttpResponseMessage(httpStatus)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    payId,
+                    dttm,
+                    resultCode,
+                    resultMessage = "OK",
+                    paymentStatus,
+                    signature = sign(signed)
+                }),
+                Encoding.UTF8,
+                "application/json")
+        });
+    }
+
+    private sealed class SequenceTimeProvider(params DateTimeOffset[] timestamps) : TimeProvider
+    {
+        private readonly Queue<DateTimeOffset> _timestamps = new(timestamps);
+
+        public override DateTimeOffset GetUtcNow() => _timestamps.Dequeue();
+    }
+
     private static CsobGatewayClient CreateClient(
         HttpMessageHandler handler,
         ICsobGatewaySignature signature,
         DateTimeOffset? currentTime = null,
-        bool isAvailable = true)
+        bool isAvailable = true,
+        TimeProvider? timeProvider = null,
+        CsobGatewayConfiguration? configuration = null)
     {
-        var configuration = new CsobGatewayConfiguration(
+        configuration ??= new CsobGatewayConfiguration(
             Enabled: true,
             CsobGatewayConfiguration.SandboxApiBaseUri,
             "M1MIPS0000",
@@ -1466,7 +1684,7 @@ public sealed class CsobGatewayClientTests
             configuration,
             new CsobGatewayAvailability(isAvailable),
             signature,
-            new FixedTimeProvider(currentTime ?? CurrentTime));
+            timeProvider ?? new FixedTimeProvider(currentTime ?? CurrentTime));
     }
 
     private static CsobGatewayClient CreateEchoClient(
@@ -1627,19 +1845,24 @@ public sealed class CsobGatewayClientTests
             File.WriteAllText(
                 gatewayPublicKeyPath,
                 _gateway.ExportSubjectPublicKeyInfoPem());
-            Signature = new CsobGatewaySignature(
-                new CsobGatewayConfiguration(
-                    Enabled: true,
-                    CsobGatewayConfiguration.SandboxApiBaseUri,
-                    "M1MIPS0000",
-                    merchantPrivateKeyPath,
-                    gatewayPublicKeyPath,
-                    new Uri("https://shop.example.com/payments/csob/return"),
-                    900,
-                    TimeSpan.FromSeconds(30)));
+            Configuration = new CsobGatewayConfiguration(
+                Enabled: true,
+                CsobGatewayConfiguration.SandboxApiBaseUri,
+                "M1MIPS0000",
+                merchantPrivateKeyPath,
+                gatewayPublicKeyPath,
+                new Uri("https://shop.example.com/payments/csob/return"),
+                900,
+                TimeSpan.FromSeconds(30));
+            Signature = new CsobGatewaySignature(Configuration);
         }
 
         public CsobGatewaySignature Signature { get; }
+
+        public CsobGatewayConfiguration Configuration { get; }
+
+        public string GatewayKeyFingerprint =>
+            Convert.ToHexStringLower(SHA256.HashData(_gateway.ExportSubjectPublicKeyInfo()));
 
         public string SignGateway(string text) =>
             Convert.ToBase64String(

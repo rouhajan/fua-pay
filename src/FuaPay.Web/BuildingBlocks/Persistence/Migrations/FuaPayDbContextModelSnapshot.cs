@@ -1283,6 +1283,82 @@ namespace FuaPay.Web.BuildingBlocks.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("next_attempt_at");
 
+                    b.Property<long?>("PaidEvidenceAmountMinorUnits")
+                        .HasColumnType("bigint")
+                        .HasColumnName("paid_evidence_amount_minor_units");
+
+                    b.Property<DateTimeOffset?>("PaidEvidenceConflictObservedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("paid_evidence_conflict_observed_at");
+
+                    b.Property<int?>("PaidEvidenceConflictPaymentStatus")
+                        .HasColumnType("integer")
+                        .HasColumnName("paid_evidence_conflict_payment_status");
+
+                    b.Property<int?>("PaidEvidenceConflictReason")
+                        .HasColumnType("integer")
+                        .HasColumnName("paid_evidence_conflict_reason");
+
+                    b.Property<int?>("PaidEvidenceConflictResultCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("paid_evidence_conflict_result_code");
+
+                    b.Property<string>("PaidEvidenceGatewayIdentity")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("paid_evidence_gateway_identity");
+
+                    b.Property<string>("PaidEvidenceGatewayKeyFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("paid_evidence_gateway_key_fingerprint");
+
+                    b.Property<Guid?>("PaidEvidenceInitiationCorrelationId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("paid_evidence_initiation_correlation_id");
+
+                    b.Property<long?>("PaidEvidenceOrderNumber")
+                        .HasColumnType("bigint")
+                        .HasColumnName("paid_evidence_order_number");
+
+                    b.Property<int?>("PaidEvidencePaymentStatus")
+                        .HasColumnType("integer")
+                        .HasColumnName("paid_evidence_payment_status");
+
+                    b.Property<string>("PaidEvidenceProviderReference")
+                        .HasMaxLength(15)
+                        .HasColumnType("character varying(15)")
+                        .HasColumnName("paid_evidence_provider_reference");
+
+                    b.Property<int?>("PaidEvidencePurpose")
+                        .HasColumnType("integer")
+                        .HasColumnName("paid_evidence_purpose");
+
+                    b.Property<DateTimeOffset?>("PaidEvidenceRequestStartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("paid_evidence_request_started_at");
+
+                    b.Property<string>("PaidEvidenceResponseDttm")
+                        .HasMaxLength(14)
+                        .HasColumnType("character varying(14)")
+                        .HasColumnName("paid_evidence_response_dttm");
+
+                    b.Property<DateTimeOffset?>("PaidEvidenceResponseReceivedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("paid_evidence_response_received_at");
+
+                    b.Property<int?>("PaidEvidenceResultCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("paid_evidence_result_code");
+
+                    b.Property<DateTimeOffset?>("PaidEvidenceVerifiedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("paid_evidence_verified_at");
+
+                    b.Property<short?>("PaidEvidenceVersion")
+                        .HasColumnType("smallint")
+                        .HasColumnName("paid_evidence_version");
+
                     b.Property<string>("ProviderReference")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)")
@@ -1346,6 +1422,10 @@ namespace FuaPay.Web.BuildingBlocks.Persistence.Migrations
                             t.HasCheckConstraint("ck_csob_reconciliation_completion_consistent", "(state = 4 AND completed_at IS NOT NULL) OR (state <> 4 AND completed_at IS NULL)");
 
                             t.HasCheckConstraint("ck_csob_reconciliation_lease_consistent", "(state = 2 AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL) OR (state <> 2 AND lease_token IS NULL AND lease_expires_at IS NULL)");
+
+                            t.HasCheckConstraint("ck_csob_reconciliation_paid_evidence", "num_nonnulls(\n    paid_evidence_version, paid_evidence_provider_reference, paid_evidence_order_number,\n    paid_evidence_initiation_correlation_id, paid_evidence_purpose, paid_evidence_amount_minor_units,\n    paid_evidence_result_code, paid_evidence_payment_status, paid_evidence_response_dttm,\n    paid_evidence_request_started_at, paid_evidence_response_received_at, paid_evidence_verified_at,\n    paid_evidence_gateway_identity, paid_evidence_gateway_key_fingerprint\n) = 0 OR (\n    num_nonnulls(\n        paid_evidence_version, paid_evidence_provider_reference, paid_evidence_order_number,\n        paid_evidence_initiation_correlation_id, paid_evidence_purpose, paid_evidence_amount_minor_units,\n        paid_evidence_result_code, paid_evidence_payment_status, paid_evidence_response_dttm,\n        paid_evidence_request_started_at, paid_evidence_response_received_at, paid_evidence_verified_at,\n        paid_evidence_gateway_identity, paid_evidence_gateway_key_fingerprint\n    ) = 14 AND\n    paid_evidence_version = 1 AND provider_reference IS NOT NULL AND\n    paid_evidence_provider_reference = provider_reference AND\n    btrim(paid_evidence_provider_reference) = paid_evidence_provider_reference AND\n    length(paid_evidence_provider_reference) BETWEEN 1 AND 15 AND\n    paid_evidence_order_number BETWEEN 1 AND 9999999999 AND\n    paid_evidence_initiation_correlation_id <> '00000000-0000-0000-0000-000000000000'::uuid AND\n    paid_evidence_purpose IN (1, 2) AND paid_evidence_amount_minor_units > 0 AND\n    paid_evidence_result_code = 0 AND paid_evidence_payment_status IN (7, 8) AND\n    paid_evidence_response_dttm ~ '^[0-9]{14}$' AND\n    isfinite(paid_evidence_request_started_at) AND isfinite(paid_evidence_response_received_at) AND\n    isfinite(paid_evidence_verified_at) AND\n    paid_evidence_request_started_at <= paid_evidence_response_received_at AND\n    paid_evidence_response_received_at <= paid_evidence_verified_at AND\n    paid_evidence_verified_at >= created_at AND\n    paid_evidence_gateway_identity ~ '^[0-9a-f]{64}$' AND\n    paid_evidence_gateway_key_fingerprint ~ '^[0-9a-f]{64}$'\n)");
+
+                            t.HasCheckConstraint("ck_csob_reconciliation_paid_evidence_conflict", "num_nonnulls(\n    paid_evidence_conflict_reason, paid_evidence_conflict_observed_at,\n    paid_evidence_conflict_result_code, paid_evidence_conflict_payment_status\n) = 0 OR (\n    paid_evidence_version IS NOT NULL AND\n    paid_evidence_conflict_reason IS NOT NULL AND\n    paid_evidence_conflict_observed_at IS NOT NULL AND\n    isfinite(paid_evidence_conflict_observed_at) AND\n    (\n        (paid_evidence_conflict_reason = 1 AND\n         paid_evidence_conflict_result_code IS NOT NULL AND\n         paid_evidence_conflict_payment_status IS NOT NULL AND\n         NOT (paid_evidence_conflict_result_code = 0 AND paid_evidence_conflict_payment_status IN (7, 8)))\n        OR\n        (paid_evidence_conflict_reason IN (2, 3, 4) AND\n         paid_evidence_conflict_result_code IS NULL AND paid_evidence_conflict_payment_status IS NULL)\n    )\n)");
 
                             t.HasCheckConstraint("ck_csob_reconciliation_payment_not_empty", "payment_id <> '00000000-0000-0000-0000-000000000000'::uuid");
 

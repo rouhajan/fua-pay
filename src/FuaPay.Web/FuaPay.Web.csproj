@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="FuaPay.DatabaseTests" />
     <InternalsVisibleTo Include="FuaPay.Web.Tests" />
   </ItemGroup>
 
