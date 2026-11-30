@@ -374,6 +374,7 @@ internal sealed class CsobPaymentReconciliationService :
                 gatewayResultCode);
         }
 
+        using var transactionBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
             // The web request may have completed initialization during payment/status.
@@ -432,8 +433,8 @@ internal sealed class CsobPaymentReconciliationService :
                         return null;
                     }
 
-                    using var deadline = locked.CreateMutationDeadline(ct);
-                    ct = deadline.Token;
+                    // The transaction owns this budget through COMMIT, not just the callback.
+                    transactionBudget.CancelAfter(locked.Remaining());
                     var verifiedAt = _timeProvider.GetUtcNow();
                     currentPayment.MarkPending(payId, verifiedAt);
                     currentInitiation.RecoverObservedInitialization(
@@ -464,7 +465,7 @@ internal sealed class CsobPaymentReconciliationService :
                         gatewayResultCode,
                         StateChanged: true);
                 },
-                cancellationToken);
+                transactionBudget.Token);
             return result ?? throw CreatePaidEvidenceConflict(observation);
         }
         catch (PaymentConcurrencyException)
@@ -504,6 +505,7 @@ internal sealed class CsobPaymentReconciliationService :
             int gatewayPaymentStatus,
             CancellationToken cancellationToken)
     {
+        using var transactionBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
             var result = await _transaction.ExecuteTopLevelAsync<CsobPaymentReconciliationResult?>(
@@ -565,8 +567,8 @@ internal sealed class CsobPaymentReconciliationService :
                         return null;
                     }
 
-                    using var deadline = locked.CreateMutationDeadline(ct);
-                    ct = deadline.Token;
+                    // The transaction owns this budget through COMMIT, not just the callback.
+                    transactionBudget.CancelAfter(locked.Remaining());
                     var expiredAt = _timeProvider.GetUtcNow();
 
                     if (currentPayment.Status == PaymentStatus.Pending)
@@ -631,7 +633,7 @@ internal sealed class CsobPaymentReconciliationService :
                         gatewayResultCode,
                         StateChanged: true);
                 },
-                cancellationToken);
+                transactionBudget.Token);
             return result ?? throw CreatePaidEvidenceConflict(observation);
         }
         catch (PaymentConcurrencyException)
@@ -779,6 +781,7 @@ internal sealed class CsobPaymentReconciliationService :
             CancellationToken cancellationToken,
             CsobVerifiedReturnEvidence? verifiedExpiry = null)
     {
+        using var transactionBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
             var result = await _transaction.ExecuteTopLevelAsync<CsobPaymentReconciliationResult?>(
@@ -790,8 +793,8 @@ internal sealed class CsobPaymentReconciliationService :
                         return null;
                     }
 
-                    using var deadline = locked.CreateMutationDeadline(ct);
-                    ct = deadline.Token;
+                    // The transaction owns this budget through COMMIT, not just the callback.
+                    transactionBudget.CancelAfter(locked.Remaining());
                     var payment =
                         await _paymentRepository
                             .FindByProviderReferenceAsync(
@@ -901,7 +904,7 @@ internal sealed class CsobPaymentReconciliationService :
                         gatewayResultCode,
                         changed);
                 },
-                cancellationToken);
+                transactionBudget.Token);
             return result ?? throw CreatePaidEvidenceConflict(observation);
         }
         catch (PaymentConcurrencyException)
