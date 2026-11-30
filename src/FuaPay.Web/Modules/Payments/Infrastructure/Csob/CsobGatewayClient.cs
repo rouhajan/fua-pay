@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 
-public sealed class CsobGatewayClient : ICsobGatewayClient
+public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusClient
 {
     private const string ApiVersion = "v1.9";
 
@@ -181,7 +183,56 @@ public sealed class CsobGatewayClient : ICsobGatewayClient
 
     public async Task<CsobPaymentStatusResult> GetStatusAsync(
         string payId,
+        CancellationToken cancellationToken = default) =>
+        (await ReadStatusAsync(payId, cancellationToken)).Result;
+
+    Task<CsobVerifiedStatusObservation> ICsobVerifiedStatusClient.GetVerifiedStatusAsync(
+        string payId,
+        CancellationToken cancellationToken) => GetVerifiedStatusAsync(payId, cancellationToken);
+
+    internal async Task<CsobVerifiedStatusObservation> GetVerifiedStatusAsync(
+        string payId,
         CancellationToken cancellationToken = default)
+    {
+        if (_signature is not CsobGatewaySignature verifier ||
+            !string.Equals(_httpClient.BaseAddress?.AbsoluteUri, _configuration.ApiBaseUri.AbsoluteUri, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "A verified status observation requires the configured CSOB client and RSA verifier.");
+        }
+
+        var (result, responseDttm, requestStartedAt, responseReceivedAt) =
+            await ReadStatusAsync(payId, cancellationToken);
+        var verifiedAt = _timeProvider.GetUtcNow();
+        if (requestStartedAt > responseReceivedAt || responseReceivedAt > verifiedAt)
+        {
+            throw new CsobGatewayException("Časy ověření odpovědi payment/status nejsou v pořadí.");
+        }
+
+        var gatewayAuthority = _configuration.ApiBaseUri.GetComponents(
+            UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+        var gatewayIdentity = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            string.Join('\n', "csob", ApiVersion, gatewayAuthority, _configuration.MerchantId))));
+
+        return new CsobVerifiedStatusObservation(
+            result.PayId,
+            result.ResultCode,
+            result.PaymentStatus,
+            responseDttm,
+            requestStartedAt,
+            responseReceivedAt,
+            verifiedAt,
+            gatewayIdentity,
+            verifier.GetVerificationKeyFingerprint());
+    }
+
+    private async Task<(
+        CsobPaymentStatusResult Result,
+        string ResponseDttm,
+        DateTimeOffset RequestStartedAt,
+        DateTimeOffset ResponseReceivedAt)> ReadStatusAsync(
+        string payId,
+        CancellationToken cancellationToken)
     {
         _availability.EnsureEnabled();
         var normalizedPayId = CsobPayId.RequireGatewayInput(payId);
@@ -227,7 +278,7 @@ public sealed class CsobGatewayClient : ICsobGatewayClient
                 "Odpověď payment/status patří jiné platbě než požadované payId.");
         }
 
-        return new CsobPaymentStatusResult(
+        var result = new CsobPaymentStatusResult(
             responsePayId,
             gatewayResponse.ResultCode,
             RequireResponseValue(
@@ -238,6 +289,8 @@ public sealed class CsobGatewayClient : ICsobGatewayClient
                     "Odpověď payment/status neobsahuje stav platby."),
             gatewayResponse.AuthCode,
             gatewayResponse.StatusDetail);
+
+        return (result, gatewayResponse.Dttm!, requestStartedAt, responseReceivedAt);
     }
 
     public async Task<CsobPaymentReverseResult> ReverseAsync(

@@ -8,6 +8,7 @@ using FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace FuaPay.DatabaseTests;
 
@@ -523,6 +524,185 @@ public sealed class PaymentInitiationPersistenceTests :
         }
     }
 
+    [Fact]
+    public async Task InitializeAsync_ClientAbortAfterStartRetainsProviderReference()
+    {
+        var payment = CreatePayment(PaymentProvider.Csob);
+        var initiation = CreateInitiation(payment, 9_000_000_010L);
+        var candidate = new PaymentProviderInitializationResult(
+            PaymentProvider.Csob,
+            "payabort00001",
+            new Uri("https://example.test/process/payabort00001"));
+        using var clientAbort = new CancellationTokenSource();
+        var provider = new ClientAbortProvider(
+            _factory, payment.Id, candidate, clientAbort);
+
+        try
+        {
+            using (var createScope = _factory.Services.CreateScope())
+            {
+                await createScope.ServiceProvider
+                    .GetRequiredService<IPaymentRepository>()
+                    .AddPreparedAsync(payment, initiation);
+            }
+
+            using (var serviceScope = _factory.Services.CreateScope())
+            {
+                var services = serviceScope.ServiceProvider;
+                var service = new PaymentInitiationService(
+                    services.GetRequiredService<IPaymentRepository>(),
+                    services.GetRequiredService<IPaymentInitiationRepository>(),
+                    provider,
+                    services.GetRequiredService<IApplicationTransaction>(),
+                    new FixedTimeProvider(CreatedAt.AddSeconds(10)),
+                    services.GetRequiredService<IAuditTrail>());
+
+                try
+                {
+                    await service.InitializeAsync(payment.Id, clientAbort.Token);
+                }
+                catch (OperationCanceledException) when (clientAbort.IsCancellationRequested)
+                {
+                    // The client may no longer be able to receive the outcome.
+                    // Inspect the durable result independently of that request.
+                }
+            }
+
+            Assert.True(clientAbort.IsCancellationRequested);
+            Assert.Equal(1, provider.InitializeCalls);
+
+            Payment persistedPayment;
+            PaymentInitiation persistedInitiation;
+            using (var verifyScope = _factory.Services.CreateScope())
+            {
+                var services = verifyScope.ServiceProvider;
+                persistedPayment = Assert.IsType<Payment>(
+                    await services.GetRequiredService<IPaymentRepository>()
+                        .FindByIdAsync(payment.Id));
+                persistedInitiation = Assert.IsType<PaymentInitiation>(
+                    await services.GetRequiredService<IPaymentInitiationRepository>()
+                        .FindByPaymentIdAsync(payment.Id));
+            }
+
+            using (var retryScope = _factory.Services.CreateScope())
+            {
+                var services = retryScope.ServiceProvider;
+                var service = new PaymentInitiationService(
+                    services.GetRequiredService<IPaymentRepository>(),
+                    services.GetRequiredService<IPaymentInitiationRepository>(),
+                    provider,
+                    services.GetRequiredService<IApplicationTransaction>(),
+                    new FixedTimeProvider(CreatedAt.AddSeconds(11)),
+                    services.GetRequiredService<IAuditTrail>());
+
+                await service.InitializeIfPreparedAsync(persistedPayment);
+            }
+
+            Assert.Equal(1, provider.InitializeCalls);
+            Assert.True(
+                (persistedPayment.Status == PaymentStatus.Pending &&
+                    persistedInitiation.State == PaymentInitiationState.Initialized &&
+                    persistedPayment.ProviderReference == candidate.ProviderReference &&
+                    persistedInitiation.ProcessUri == candidate.ProcessUri) ||
+                (persistedPayment.Status == PaymentStatus.Created &&
+                    persistedInitiation.State == PaymentInitiationState.Uncertain &&
+                    persistedPayment.ProviderReference is null &&
+                    persistedInitiation.ObservedProviderReference == candidate.ProviderReference &&
+                    persistedInitiation.ObservedProcessUri == candidate.ProcessUri),
+                "#105: client cancellation after the durable start must not discard the provider result.");
+        }
+        finally
+        {
+            await DeletePaymentAsync(payment.Id);
+        }
+    }
+
+    [Fact]
+    public async Task InitializeAsync_HostShutdownAfterClaimRetainsUncertainStateWithoutReplay()
+    {
+        var payment = CreatePayment(PaymentProvider.Csob);
+        var initiation = CreateInitiation(payment, 9_000_000_011L);
+        var candidate = new PaymentProviderInitializationResult(
+            PaymentProvider.Csob,
+            "paystop000001",
+            new Uri("https://example.test/process/paystop000001"));
+        using var stopping = new CancellationTokenSource();
+        var provider = new ClientAbortProvider(
+            _factory, payment.Id, candidate, stopping);
+        var lifetime = new TestHostLifetime(stopping.Token);
+
+        try
+        {
+            using (var createScope = _factory.Services.CreateScope())
+            {
+                await createScope.ServiceProvider
+                    .GetRequiredService<IPaymentRepository>()
+                    .AddPreparedAsync(payment, initiation);
+            }
+
+            using (var serviceScope = _factory.Services.CreateScope())
+            {
+                var services = serviceScope.ServiceProvider;
+                var service = new PaymentInitiationService(
+                    services.GetRequiredService<IPaymentRepository>(),
+                    services.GetRequiredService<IPaymentInitiationRepository>(),
+                    provider,
+                    services.GetRequiredService<IApplicationTransaction>(),
+                    new FixedTimeProvider(CreatedAt.AddSeconds(10)),
+                    services.GetRequiredService<IAuditTrail>(),
+                    lifetime);
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                    () => service.InitializeAsync(payment.Id));
+            }
+
+            Assert.True(stopping.IsCancellationRequested);
+            Assert.Equal(1, provider.InitializeCalls);
+
+            using (var retryScope = _factory.Services.CreateScope())
+            {
+                var services = retryScope.ServiceProvider;
+                var persistedPayment = Assert.IsType<Payment>(
+                    await services.GetRequiredService<IPaymentRepository>()
+                        .FindByIdAsync(payment.Id));
+                var persistedInitiation = Assert.IsType<PaymentInitiation>(
+                    await services.GetRequiredService<IPaymentInitiationRepository>()
+                        .FindByPaymentIdAsync(payment.Id));
+
+                Assert.Equal(PaymentStatus.Created, persistedPayment.Status);
+                Assert.Null(persistedPayment.ProviderReference);
+                Assert.Equal(PaymentInitiationState.Uncertain, persistedInitiation.State);
+                Assert.Null(persistedInitiation.ObservedProviderReference);
+
+                // A fresh request after restart cannot repeat the claimed POST.
+                var service = new PaymentInitiationService(
+                    services.GetRequiredService<IPaymentRepository>(),
+                    services.GetRequiredService<IPaymentInitiationRepository>(),
+                    provider,
+                    services.GetRequiredService<IApplicationTransaction>(),
+                    new FixedTimeProvider(CreatedAt.AddSeconds(11)),
+                    services.GetRequiredService<IAuditTrail>());
+                await service.InitializeIfPreparedAsync(persistedPayment);
+            }
+
+            Assert.Equal(1, provider.InitializeCalls);
+        }
+        finally
+        {
+            await DeletePaymentAsync(payment.Id);
+        }
+    }
+
+    private sealed class TestHostLifetime(CancellationToken stopping) :
+        IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => stopping;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+
+        public void StopApplication() => throw new NotSupportedException();
+    }
+
     private static Payment CreatePayment(
         PaymentProvider provider = PaymentProvider.Development)
     {
@@ -614,6 +794,63 @@ public sealed class PaymentInitiationPersistenceTests :
             Assert.Equal(
                 candidate.ProviderReference,
                 persisted.ObservedProviderReference);
+        }
+    }
+
+    private sealed class ClientAbortProvider : IPaymentProviderInitiator
+    {
+        private readonly WebApplicationFactory<Program> _factory;
+        private readonly Guid _paymentId;
+        private readonly PaymentProviderInitializationResult _candidate;
+        private readonly CancellationTokenSource _clientAbort;
+
+        public ClientAbortProvider(
+            WebApplicationFactory<Program> factory,
+            Guid paymentId,
+            PaymentProviderInitializationResult candidate,
+            CancellationTokenSource clientAbort)
+        {
+            _factory = factory;
+            _paymentId = paymentId;
+            _candidate = candidate;
+            _clientAbort = clientAbort;
+        }
+
+        public PaymentProvider Provider => PaymentProvider.Csob;
+        public int InitializeCalls { get; private set; }
+
+        public void EnsureAvailable()
+        {
+        }
+
+        public async Task<PaymentProviderInitializationResult> InitializeAsync(
+            PaymentProviderInitializationRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            InitializeCalls++;
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var persisted = Assert.IsType<PaymentInitiation>(
+                    await scope.ServiceProvider
+                        .GetRequiredService<IPaymentInitiationRepository>()
+                        .FindByPaymentIdAsync(_paymentId, cancellationToken));
+                Assert.Equal(PaymentInitiationState.InProgress, persisted.State);
+            }
+
+            // Model a cancellation-aware provider operation in flight when
+            // the client disconnects. No external HTTP call is made.
+            _clientAbort.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            return _candidate;
+        }
+
+        public Task VerifyAsync(
+            PaymentProviderInitializationResult candidate,
+            CancellationToken cancellationToken = default)
+        {
+            Assert.Equal(_candidate.ProviderReference, candidate.ProviderReference);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
         }
     }
 
