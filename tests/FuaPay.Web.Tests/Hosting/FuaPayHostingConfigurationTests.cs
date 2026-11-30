@@ -147,6 +147,21 @@ public sealed class FuaPayHostingConfigurationTests
     }
 
     [Fact]
+    public void ValidateForEnvironment_ProductionWithMultipleExplicitHosts_Passes()
+    {
+        using var keyRing =
+            new TemporaryDirectory("fua-pay-key-ring-test");
+        var configuration = CreateConfiguration(
+            new Dictionary<string, string?>
+            {
+                ["AllowedHosts"] = "fuapay.example.test; alias.example.test",
+                ["DataProtection:KeyRingPath"] = keyRing.Path
+            });
+        var result = FuaPayHostingConfiguration.Resolve(configuration);
+        result.ValidateForEnvironment(Environments.Production, configuration);
+    }
+
+    [Fact]
     public void ValidateForEnvironment_ProductionWithStartupMigrations_Throws()
     {
         var configuration = CreateConfiguration(

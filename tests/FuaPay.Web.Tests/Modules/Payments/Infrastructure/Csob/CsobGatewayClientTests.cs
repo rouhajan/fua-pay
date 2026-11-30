@@ -1500,6 +1500,20 @@ public sealed class CsobGatewayClientTests
             entry => entry.Contains(payId, StringComparison.Ordinal));
         Assert.DoesNotContain(capture.Entries,
             entry => entry.Contains(signatureMarker, StringComparison.Ordinal));
+        Assert.DoesNotContain(capture.Entries,
+            entry => entry.Contains("M1MIPS0000", StringComparison.Ordinal));
+        Assert.Contains(capture.Entries,
+            entry => entry.Contains("CSOB HTTP", StringComparison.Ordinal));
+        var diagnostic = outcome switch
+        {
+            "success" => "status 200",
+            "http-error" => "status 502",
+            "timeout" => "cancelled-or-timeout",
+            "transport-error" => "transport-error",
+            _ => throw new ArgumentOutOfRangeException(nameof(outcome))
+        };
+        Assert.Contains(capture.Entries,
+            entry => entry.Contains(diagnostic, StringComparison.Ordinal));
     }
 
     private sealed class LogProbeHandler(string outcome, string payId)
