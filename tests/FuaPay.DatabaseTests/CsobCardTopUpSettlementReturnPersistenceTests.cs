@@ -218,6 +218,61 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
         }
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("wrong-owner")]
+    [InlineData("wrong-type")]
+    [InlineData("wrong-amount")]
+    public async Task OriginalCreditMismatch_RejectsBeforeProviderOrReservation(
+        string provenance)
+    {
+        var scenario = await SeedAsync(12_500, provenance);
+        var gateway = new DirectGateway();
+        var command = Command(scenario);
+
+        try
+        {
+            CreditAccount before;
+            using (var beforeScope = _factory.Services.CreateScope())
+            {
+                before = Assert.IsType<CreditAccount>(
+                    await beforeScope.ServiceProvider
+                        .GetRequiredService<ICreditAccountRepository>()
+                        .FindByOwnerIdAsync(
+                            scenario.CustomerUserId,
+                            CancellationToken.None));
+            }
+            Assert.Equal(new Money(12_500), before.Balance);
+
+            var result = await CaptureAsync(() => RunAsync(command, gateway));
+
+            Assert.Equal(0, gateway.ReverseCalls);
+            Assert.Equal(0, gateway.StatusCalls);
+            Assert.False(result.Succeeded);
+            var error = Assert.IsType<CardTopUpSettlementReturnNotAllowedException>(
+                result.Error);
+            Assert.Equal(scenario.PaymentId, error.OriginalPaymentId);
+
+            using var verifyScope = _factory.Services.CreateScope();
+            var services = verifyScope.ServiceProvider;
+            Assert.Null(await services.GetRequiredService<ISettlementReturnRepository>()
+                .FindByRequestIdAsync(command.RequestId));
+            var after = Assert.IsType<CreditAccount>(
+                await services.GetRequiredService<ICreditAccountRepository>()
+                    .FindByOwnerIdAsync(
+                        scenario.CustomerUserId,
+                        CancellationToken.None));
+            Assert.Equal(before.Balance, after.Balance);
+            Assert.Equal(
+                before.Movements.Select(m => (m.OperationId, m.Type, m.Amount)),
+                after.Movements.Select(m => (m.OperationId, m.Type, m.Amount)));
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
     private static async Task<Captured<T>> CaptureAsync<T>(Func<Task<T>> action)
     {
         try
@@ -265,7 +320,9 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
             .ReturnAsync(command);
     }
 
-    private async Task<Scenario> SeedAsync(long creditMinorUnits)
+    private async Task<Scenario> SeedAsync(
+        long creditMinorUnits,
+        string? invalidProvenance = null)
     {
         using var scope = _factory.Services.CreateScope();
         var services = scope.ServiceProvider;
@@ -286,19 +343,53 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
             .AddAsync(payment);
 
         var account = new CreditAccount(Guid.NewGuid(), customerId);
-        account.Credit(
-            Guid.NewGuid(),
-            new Money(creditMinorUnits),
-            TestTime.AddMinutes(-7),
-            "Test CSOB top-up");
-        await services.GetRequiredService<ICreditAccountRepository>()
-            .AddAsync(account, CancellationToken.None);
+        var accounts = services.GetRequiredService<ICreditAccountRepository>();
+        Guid? otherAccountId = null;
+        switch (invalidProvenance)
+        {
+            case "wrong-owner":
+                var otherAccount = new CreditAccount(Guid.NewGuid(), Guid.NewGuid());
+                otherAccount.Credit(
+                    payment.Id, payment.Amount, TestTime.AddMinutes(-7),
+                    "Synthetic original credit of another owner");
+                await accounts.AddAsync(otherAccount, CancellationToken.None);
+                otherAccountId = otherAccount.Id;
+                goto case "missing";
+            case "wrong-type":
+                account.Credit(
+                    Guid.NewGuid(),
+                    new Money(creditMinorUnits + payment.Amount.MinorUnits),
+                    TestTime.AddMinutes(-8), "Synthetic independent credit");
+                account.Debit(
+                    payment.Id, payment.Amount, TestTime.AddMinutes(-7),
+                    "Synthetic debit with payment operation identity");
+                break;
+            case "wrong-amount":
+                account.Credit(
+                    payment.Id, new Money(1_000), TestTime.AddMinutes(-8),
+                    "Synthetic original credit with wrong amount");
+                account.Credit(
+                    Guid.NewGuid(), new Money(creditMinorUnits - 1_000),
+                    TestTime.AddMinutes(-7), "Synthetic independent credit");
+                break;
+            case null:
+            case "missing":
+                account.Credit(
+                    Guid.NewGuid(), new Money(creditMinorUnits),
+                    TestTime.AddMinutes(-7), "Test CSOB top-up");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(invalidProvenance));
+        }
+
+        await accounts.AddAsync(account, CancellationToken.None);
 
         return new Scenario(
             payment.Id,
             customerId,
             account.Id,
-            payId);
+            payId,
+            otherAccountId);
     }
 
     private async Task DeleteAsync(Scenario scenario)
@@ -333,6 +424,13 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
             DELETE FROM credits.accounts WHERE id = {scenario.AccountId};
             DELETE FROM payments.payments WHERE id = {scenario.PaymentId};
             """);
+        if (scenario.OtherAccountId is Guid otherAccountId)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM credits.movements WHERE account_id = {otherAccountId};
+                DELETE FROM credits.accounts WHERE id = {otherAccountId};
+                """);
+        }
     }
 
     private static CardTopUpSettlementReturnCommand Command(Scenario scenario) =>
@@ -346,7 +444,8 @@ public sealed class CsobCardTopUpSettlementReturnPersistenceTests :
         Guid PaymentId,
         Guid CustomerUserId,
         Guid AccountId,
-        string PayId);
+        string PayId,
+        Guid? OtherAccountId);
 
     private sealed record Captured<T>(
         bool Succeeded,
