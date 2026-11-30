@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
@@ -5,6 +6,9 @@ using System.Text;
 using System.Text.Json;
 
 using FuaPay.Web.Modules.Payments.Infrastructure.Csob;
+
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace FuaPay.Web.Tests.Modules.Payments.Infrastructure.Csob;
 
@@ -1439,6 +1443,173 @@ public sealed class CsobGatewayClientTests
             exception.Message,
             StringComparison.OrdinalIgnoreCase);
         Assert.Empty(signature.VerifiedTexts);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("http-error")]
+    [InlineData("timeout")]
+    [InlineData("transport-error")]
+    public async Task RegisteredHttpClient_DoesNotLogSensitiveRequestPath(
+        string outcome)
+    {
+        const string payId = "testpay123456";
+        const string signatureMarker = "merchant-signature";
+        using var capture = new CapturingLoggerProvider();
+        using var handler = new LogProbeHandler(outcome, payId);
+        var services = new ServiceCollection();
+        services.AddLogging(builder => builder
+            .ClearProviders()
+            .SetMinimumLevel(LogLevel.Trace)
+            .AddProvider(capture));
+        services.AddSingleton<TimeProvider>(new FixedTimeProvider(CurrentTime));
+        services.AddCsobPaymentGateway(
+            new CsobGatewayConfiguration(
+                Enabled: true,
+                CsobGatewayConfiguration.SandboxApiBaseUri,
+                "M1MIPS0000",
+                "unused-private-key",
+                "unused-public-key",
+                new Uri("https://shop.example.com/payments/csob/return"),
+                900,
+                TimeSpan.FromSeconds(30)));
+        services.AddSingleton<ICsobGatewaySignature>(
+            new RecordingSignature { VerificationResult = true });
+        services.AddHttpClient<ICsobGatewayClient, CsobGatewayClient>()
+            .ConfigurePrimaryHttpMessageHandler(() => handler);
+
+        using var provider = services.BuildServiceProvider();
+        var client = provider.GetRequiredService<ICsobGatewayClient>();
+        if (outcome == "success")
+        {
+            var result = await client.GetStatusAsync(payId);
+            Assert.Equal(payId, result.PayId);
+            Assert.Equal(0, result.ResultCode);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<CsobGatewayException>(
+                () => client.GetStatusAsync(payId));
+        }
+
+        Assert.Equal(1, handler.RequestCount);
+        Assert.Contains(payId, handler.RequestPath, StringComparison.Ordinal);
+        Assert.Contains(signatureMarker, handler.RequestPath, StringComparison.Ordinal);
+        Assert.NotEmpty(capture.Entries);
+        Assert.DoesNotContain(capture.Entries,
+            entry => entry.Contains(payId, StringComparison.Ordinal));
+        Assert.DoesNotContain(capture.Entries,
+            entry => entry.Contains(signatureMarker, StringComparison.Ordinal));
+        Assert.DoesNotContain(capture.Entries,
+            entry => entry.Contains("M1MIPS0000", StringComparison.Ordinal));
+        Assert.Contains(capture.Entries,
+            entry => entry.Contains("CSOB HTTP", StringComparison.Ordinal));
+        var diagnostic = outcome switch
+        {
+            "success" => "status 200",
+            "http-error" => "status 502",
+            "timeout" => "cancelled-or-timeout",
+            "transport-error" => "transport-error",
+            _ => throw new ArgumentOutOfRangeException(nameof(outcome))
+        };
+        Assert.Contains(capture.Entries,
+            entry => entry.Contains(diagnostic, StringComparison.Ordinal));
+    }
+
+    private sealed class LogProbeHandler(string outcome, string payId)
+        : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+        public string RequestPath { get; private set; } = string.Empty;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            RequestPath = request.RequestUri!.AbsolutePath;
+            return outcome switch
+            {
+                "success" => Task.FromResult(
+                    new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            JsonSerializer.Serialize(new
+                            {
+                                payId,
+                                dttm = "20260701120001",
+                                resultCode = 0,
+                                resultMessage = "OK",
+                                paymentStatus = 1,
+                                signature = "gateway-signature"
+                            }),
+                            Encoding.UTF8, "application/json")
+                    }),
+                "http-error" => Task.FromResult(
+                    new HttpResponseMessage(HttpStatusCode.BadGateway)
+                    {
+                        Content = new StringContent("{}", Encoding.UTF8,
+                            "application/json")
+                    }),
+                "timeout" => Task.FromException<HttpResponseMessage>(
+                    new TaskCanceledException("Synthetic timeout")),
+                "transport-error" => Task.FromException<HttpResponseMessage>(
+                    new HttpRequestException("Synthetic transport error")),
+                _ => throw new ArgumentOutOfRangeException(nameof(outcome))
+            };
+        }
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        public ConcurrentQueue<string> Entries { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) =>
+            new CapturingLogger(Entries);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CapturingLogger(ConcurrentQueue<string> entries)
+            : ILogger
+        {
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull
+            {
+                CaptureState(state);
+                return null;
+            }
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                entries.Enqueue(formatter(state, exception));
+                CaptureState(state);
+                if (exception is not null)
+                {
+                    entries.Enqueue(exception.ToString());
+                }
+            }
+
+            private void CaptureState<TState>(TState state)
+            {
+                entries.Enqueue(state?.ToString() ?? string.Empty);
+                if (state is IEnumerable<KeyValuePair<string, object?>> values)
+                {
+                    foreach (var value in values)
+                    {
+                        entries.Enqueue(value.Value?.ToString() ?? string.Empty);
+                    }
+                }
+            }
+        }
     }
 
     private static CsobGatewayClient CreateClient(
