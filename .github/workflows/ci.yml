@@ -416,3 +416,38 @@ jobs:
             git status --short
             exit 1
           fi
+
+      # Keep the exact archive generated and checked by the production-version
+      # PostgreSQL job. This is an unsigned test artifact, not a release or deployment.
+      - name: Prepare verified staging candidate bundle
+        if: ${{ matrix.postgres == '16.15' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/fuapay-staging-candidate"
+          mkdir "$bundle"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cp "$RUNNER_TEMP/fuapay-linux-x64.tar.gz" "$bundle/"
+          cp "$RUNNER_TEMP/fuapay-migrations/fuapay-migrations.sql" "$bundle/"
+          cp "$RUNNER_TEMP/fuapay-migrations/fuapay-migrations.execution.sql" "$bundle/"
+          (
+            cd "$bundle"
+            sha256sum fuapay-linux-x64.tar.gz fuapay-migrations.sql fuapay-migrations.execution.sql > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+          printf 'tested_commit=%s\nsource_tree=%s\napplication_tree=%s\nrun_id=%s\nrun_attempt=%s\npostgresql=16.15\nstatus=TEST_ONLY_NO_DEPLOYMENT\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" "$(git rev-parse HEAD:src/FuaPay.Web)" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$bundle/source.txt"
+          cat "$bundle/source.txt"
+          cat "$bundle/SHA256SUMS"
+
+      - name: Upload verified staging candidate
+        if: ${{ matrix.postgres == '16.15' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuapay-test-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fuapay-staging-candidate/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: false
