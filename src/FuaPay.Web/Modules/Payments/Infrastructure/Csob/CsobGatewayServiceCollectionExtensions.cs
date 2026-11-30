@@ -76,6 +76,11 @@ public static class CsobGatewayServiceCollectionExtensions
         services.AddScoped<ICsobExpiryCorrectionGuard>(
             provider => provider.GetRequiredService<
                 EfCsobPaymentRecoveryRepository>());
+        services.AddScoped<ICsobRefundEvidenceStore, EfCsobRefundEvidenceStore>();
+        services.AddScoped<EfCsobPaidEvidenceStore>();
+        services.AddScoped<ICsobPaidEvidenceStore>(provider => provider.GetRequiredService<EfCsobPaidEvidenceStore>());
+        services.AddScoped<ICsobPaymentMutationFence, EfCsobPaymentMutationFence>();
+        services.AddScoped<ICsobPaymentCommitReader, EfCsobPaymentCommitReader>();
         services.TryAddSingleton<CsobPaymentReconciliationHealth>();
 
         if (!configuration.Enabled)
@@ -89,6 +94,7 @@ public static class CsobGatewayServiceCollectionExtensions
             return services;
         }
 
+        services.AddScoped<ICsobRefundExecution, CsobRefundExecution>();
         services.AddScoped<CsobPaymentProviderInitiator>();
         if (activateProviderInitiator)
         {
@@ -105,6 +111,7 @@ public static class CsobGatewayServiceCollectionExtensions
                 provider => provider.GetRequiredService<
                     CsobPaymentProviderInitiator>());
         }
+        services.AddScoped<ICsobClaimedPaymentSettlement>(provider => provider.GetRequiredService<PaymentSettlementService>());
         services.AddScoped<CsobPaymentReconciliationService>();
         services.AddScoped<ICsobPaymentReconciliationService>(
             provider => provider.GetRequiredService<
@@ -137,6 +144,7 @@ public static class CsobGatewayServiceCollectionExtensions
                 CsobCryptographicMaterialStartupValidator>();
         }
 
+        services.AddTransient<CsobGatewayHttpDiagnosticsHandler>();
         services.AddHttpClient<ICsobGatewayClient, CsobGatewayClient>(
             client =>
             {
@@ -147,11 +155,17 @@ public static class CsobGatewayServiceCollectionExtensions
                 client.DefaultRequestHeaders.UserAgent.ParseAdd(
                     "FuaPay/1.0 CSOB-eAPI-1.9");
             })
+            // CSOB eAPI GET paths contain payment references and signatures.
+            // Replace default URI logging with fixed, redacted diagnostics.
+            .RemoveAllLoggers()
+            .AddHttpMessageHandler<CsobGatewayHttpDiagnosticsHandler>()
             .ConfigurePrimaryHttpMessageHandler(
                 () => new HttpClientHandler
                 {
                     AllowAutoRedirect = false
-                });
+                })
+            .AddTypedClient<ICsobVerifiedStatusClient, CsobGatewayClient>()
+            .AddTypedClient<ICsobVerifiedRefundClient, CsobGatewayClient>();
 
         return services;
     }

@@ -314,8 +314,7 @@ public sealed class CsobPaymentRecoveryProcessorTests
         }
 
         public Task<CsobPaymentReconciliationResult> ReconcileAsync(
-            Guid paymentId,
-            string payId,
+            CsobPaymentRecoveryClaim claim,
             CancellationToken cancellationToken = default)
         {
             if (_exception is not null)
@@ -335,8 +334,7 @@ public sealed class CsobPaymentRecoveryProcessorTests
         public int CallCount { get; private set; }
 
         public Task<CsobPaymentReconciliationResult> ReconcileAsync(
-            Guid paymentId,
-            string payId,
+            CsobPaymentRecoveryClaim claim,
             CancellationToken cancellationToken = default)
         {
             CallCount++;
