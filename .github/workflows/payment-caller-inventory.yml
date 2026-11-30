@@ -1,0 +1,36 @@
+name: Payment caller inventory (audit only)
+
+on:
+  pull_request:
+    branches:
+      - candidate/111-verified-refund-observation
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout pinned repository source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source identity and list payment authority references
+        shell: bash
+        env:
+          SOURCE_SHA: "45289388c7504d7d136041bd69d98ba637c52462"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SOURCE_SHA:src/FuaPay.Web")" = "$(git rev-parse HEAD:src/FuaPay.Web)"
+          test "$(git diff --name-only "$SOURCE_SHA" HEAD)" = ".github/workflows/payment-caller-inventory.yml"
+          echo "Verified source SHA: $SOURCE_SHA"
+          paths=(':(glob)src/FuaPay.Web/**/*.cs' ':(glob)src/FuaPay.Web/**/*.cshtml' ':(exclude)src/FuaPay.Web/BuildingBlocks/Persistence/Migrations/**')
+          count="$(git ls-files -- "${paths[@]}" | wc -l | tr -d ' ')"
+          test "$count" = 455
+          echo "Verified complete source inventory: $count C# and Razor files, excluding generated migrations"
+          pattern='IPaymentSettlementService|ICsobClaimedPaymentSettlement|ICsobPaymentReconciliationService|VerifiedPaymentConfirmation|CsobPaymentReconciliationService|PaymentSettlementService|ICsobVerifiedRefundClient|ICsobRefundExecution|RefundWithObservationAsync|CsobRefundExecution|ICsobRefundEvidenceStore|ICsobGatewayClient|CsobGatewayClient|RefundAsync[[:space:]]*\('
+          git grep -n -E "$pattern" HEAD -- "${paths[@]}"
+          echo "Caller inventory complete; manual authority-path review remains required"
