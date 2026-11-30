@@ -259,7 +259,8 @@ public sealed class CsobRefundEvidencePersistenceTests(WebApplicationFactory<Pro
         var reference = Guid.NewGuid().ToString("N")[..15];
         var payment = new Payment(paymentId, customer,
             job ? PaymentPurposeType.Job : PaymentPurposeType.CreditTopUp,
-            jobId, new Money(12_500), PaymentProvider.Csob, Now.AddMinutes(-3));
+            jobId, new Money(12_500), PaymentProvider.Csob, Now.AddMinutes(-3),
+            creationRequestId: job ? null : Guid.NewGuid());
         payment.MarkPending(reference, Now.AddMinutes(-2));
         payment.Complete(Now.AddMinutes(-1));
         await services.GetRequiredService<IPaymentRepository>().AddAsync(payment);
