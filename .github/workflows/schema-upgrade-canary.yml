@@ -1,0 +1,149 @@
+name: Schema upgrade canary (audit only)
+
+on:
+  pull_request:
+    branches:
+      - candidate/111-verified-refund-observation
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16.15", "18.4"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: ci-admin-not-secret
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      FUA_PAY_DATABASE_TESTS_ALLOWED: "1"
+      ConnectionStrings__FuaPay: "Host=127.0.0.1;Port=5432;Database=fuapay_audit_upgrade_ci;Username=fuapay_deployer;Password=ci-deployer-not-secret;Pooling=false"
+      Database__ApplyMigrationsOnStart: "false"
+      Receipts__RegularFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      Receipts__BoldFontPath: /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+      PGPASSWORD: ci-deployer-not-secret
+      PGSSLMODE: disable
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGDATABASE: fuapay_audit_upgrade_ci
+      PGUSER: fuapay_deployer
+      SOURCE_SHA: "609c35374cc4ed9c8fde5f42d27cb113a167049b"
+      BASELINE_SHA: "830b32fe47cad1f19e58a794a1b8f3532f4ab195"
+
+    steps:
+      - name: Checkout audit-only source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: "10.0.403"
+
+      - name: Prepare disposable loopback database
+        shell: bash
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SOURCE_SHA:src/FuaPay.Web")" = "$(git rev-parse HEAD:src/FuaPay.Web)"
+          git diff --name-only "$SOURCE_SHA" HEAD | sort > "$RUNNER_TEMP/audit-paths"
+          printf '%s\n' .github/workflows/schema-upgrade-canary.yml audit/upgrade-canary/CandidateSchemaUpgradeCanaryTests.cs audit/upgrade-canary/LegacySchemaUpgradeCanaryTests.cs audit/upgrade-canary/snapshot.sql | sort | diff - "$RUNNER_TEMP/audit-paths"
+          docker exec "$POSTGRES_CONTAINER" psql --username=postgres --dbname=postgres --set=ON_ERROR_STOP=1 --command="CREATE ROLE fuapay_migrator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; CREATE ROLE fuapay_deployer LOGIN PASSWORD 'ci-deployer-not-secret' NOSUPERUSER NOCREATEDB NOCREATEROLE; GRANT fuapay_migrator TO fuapay_deployer;"
+          docker exec "$POSTGRES_CONTAINER" psql --username=postgres --dbname=postgres --set=ON_ERROR_STOP=1 --command="CREATE DATABASE fuapay_audit_upgrade_ci OWNER fuapay_migrator;"
+          test "$(psql -X -v ON_ERROR_STOP=1 -Atc "SELECT current_database() || '|' || current_user || '|' || inet_server_port()")" = "fuapay_audit_upgrade_ci|fuapay_deployer|5432"
+          echo "Verified isolated target and pinned application source"
+
+      - name: Build old and candidate code and prepare canonical migration artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE_SHA"
+          test "$(git -C "$RUNNER_TEMP/baseline" rev-parse HEAD)" = "$BASELINE_SHA"
+          cp audit/upgrade-canary/LegacySchemaUpgradeCanaryTests.cs "$RUNNER_TEMP/baseline/tests/FuaPay.DatabaseTests/"
+          cp audit/upgrade-canary/*Tests.cs tests/FuaPay.DatabaseTests/
+          prepare() (
+            cd "$1"
+            local label="$2"
+            dotnet tool restore
+            dotnet restore FuaPay.slnx --locked-mode
+            dotnet build FuaPay.slnx --configuration Release --no-restore
+            dotnet ef migrations script --idempotent --project src/FuaPay.Web/FuaPay.Web.csproj --startup-project src/FuaPay.Web/FuaPay.Web.csproj --context FuaPayDbContext --configuration Release --no-build --output "$RUNNER_TEMP/$label.sql"
+            dotnet run --project tools/FuaPay.DeploymentArtifacts/FuaPay.DeploymentArtifacts.csproj --configuration Release --no-build -- migrations prepare --input "$RUNNER_TEMP/$label.sql" --output "$RUNNER_TEMP/$label.execution.sql" --role fuapay_migrator
+            dotnet run --project tools/FuaPay.DeploymentArtifacts/FuaPay.DeploymentArtifacts.csproj --configuration Release --no-build -- migrations verify --original "$RUNNER_TEMP/$label.sql" --execution "$RUNNER_TEMP/$label.execution.sql" --role fuapay_migrator
+          )
+          prepare "$RUNNER_TEMP/baseline" baseline
+          prepare "$GITHUB_WORKSPACE" candidate
+
+      - name: Upgrade populated baseline, verify data and old repository compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql_args=(-X -v ON_ERROR_STOP=1)
+          mkdir -p "$RUNNER_TEMP/canary-results"
+          test_case() (
+            cd "$1"
+            local case_name="$2" label="$3"
+            dotnet test tests/FuaPay.DatabaseTests/FuaPay.DatabaseTests.csproj --configuration Release --no-build --no-restore --filter "FullyQualifiedName=FuaPay.DatabaseTests.$case_name" --results-directory "$RUNNER_TEMP/canary-results" --logger "trx;LogFileName=$label.trx"
+            python3 - "$RUNNER_TEMP/canary-results/$label.trx" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          counters = root.find(".//{*}Counters")
+          assert counters is not None
+          assert all(counters.get(k) == v for k, v in {"total":"1", "executed":"1", "passed":"1", "failed":"0"}.items()), counters.attrib
+          print("Exactly one canary test passed:", sys.argv[1])
+          PY
+          )
+          snapshot() {
+            psql "${psql_args[@]}" -At -f "$GITHUB_WORKSPACE/audit/upgrade-canary/snapshot.sql" > "$1"
+            test -s "$1"
+          }
+          history_count() {
+            psql "${psql_args[@]}" -Atc 'SELECT count(*) FROM app.__ef_migrations_history'
+          }
+          evidence_snapshot() {
+            psql "${psql_args[@]}" -Atc "SELECT jsonb_object_agg(key,value) FROM payments.settlement_return_provider_attempts t CROSS JOIN LATERAL jsonb_each(to_jsonb(t)) WHERE key LIKE 'refund_evidence_%'" > "$1"
+            test -s "$1"
+          }
+          psql "${psql_args[@]}" -f "$RUNNER_TEMP/baseline.execution.sql" > "$RUNNER_TEMP/baseline-migration.log"
+          before="$(history_count)"
+          test_case "$RUNNER_TEMP/baseline" LegacySchemaUpgradeCanaryTests.SeedLegacyRows seed
+          snapshot "$RUNNER_TEMP/before.json"
+          psql "${psql_args[@]}" -f "$RUNNER_TEMP/candidate.execution.sql" > "$RUNNER_TEMP/upgrade-migration.log"
+          after="$(history_count)"
+          test "$after" -eq "$((before+3))"
+          snapshot "$RUNNER_TEMP/after.json"
+          cmp "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/after.json"
+          echo "PASS: existing non-null financial data unchanged across three new migrations"
+          psql "${psql_args[@]}" -f "$RUNNER_TEMP/candidate.execution.sql" > "$RUNNER_TEMP/second-migration.log"
+          test "$(history_count)" = "$after"
+          snapshot "$RUNNER_TEMP/replay.json"
+          cmp "$RUNNER_TEMP/after.json" "$RUNNER_TEMP/replay.json"
+          echo "PASS: migration replay preserved all canary records"
+          test_case "$GITHUB_WORKSPACE" LegacySchemaUpgradeCanaryTests.VerifyLegacyRows candidate-read
+          test_case "$RUNNER_TEMP/baseline" LegacySchemaUpgradeCanaryTests.VerifyLegacyRows baseline-read
+          test_case "$GITHUB_WORKSPACE" CandidateSchemaUpgradeCanaryTests.RecordSyntheticEvidenceOnLegacyAttempt evidence-write
+          evidence_snapshot "$RUNNER_TEMP/evidence-before.json"
+          test_case "$RUNNER_TEMP/baseline" LegacySchemaUpgradeCanaryTests.OldRepositoryUpdatesOnlyKnownFields baseline-write
+          evidence_snapshot "$RUNNER_TEMP/evidence-after.json"
+          cmp "$RUNNER_TEMP/evidence-before.json" "$RUNNER_TEMP/evidence-after.json"
+          test_case "$GITHUB_WORKSPACE" CandidateSchemaUpgradeCanaryTests.ReadEvidenceAfterOldRepositoryUpdate evidence-read
+          echo "PASS: old repository diagnostic update retained all new refund evidence and the active hold"
+          echo "Schema compatibility only; NOT permission to run old payment workers or deploy"
