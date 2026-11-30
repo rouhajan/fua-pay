@@ -54,6 +54,34 @@ public sealed class PaymentInitiationServiceTests
             request.CorrelationData);
     }
 
+    [Theory]
+    [InlineData(PaymentProvider.Csob)]
+    [InlineData(PaymentProvider.Development)]
+    public async Task InitializeAsync_CancelledBeforeClaimDoesNotStartProvider(
+        PaymentProvider paymentProvider)
+    {
+        var payment = CreatePayment(paymentProvider);
+        var initiation = CreateInitiation(payment);
+        var payments = new StubPaymentRepository(payment);
+        var initiations = new StubInitiationRepository(initiation);
+        var provider = new StubProviderInitiator(
+            paymentProvider,
+            new InvalidOperationException("must not be called"));
+        var service = CreateService(payments, initiations, provider);
+        using var clientAbort = new CancellationTokenSource();
+        clientAbort.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.InitializeAsync(payment.Id, clientAbort.Token));
+
+        Assert.Equal(PaymentStatus.Created, payment.Status);
+        Assert.Equal(PaymentInitiationState.Prepared, initiation.State);
+        Assert.Equal(0, provider.InitializeCalls);
+        Assert.Equal(0, provider.VerifyCalls);
+        Assert.Equal(0, payments.SaveCalls);
+        Assert.Equal(0, initiations.SaveCalls);
+    }
+
     [Fact]
     public async Task InitializeAsync_ProviderFailureLeavesPaymentCreatedAndMarksUncertain()
     {
