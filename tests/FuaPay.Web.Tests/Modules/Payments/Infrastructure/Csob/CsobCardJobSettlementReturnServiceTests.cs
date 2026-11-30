@@ -1306,7 +1306,27 @@ public sealed class CsobCardJobSettlementReturnServiceTests
             CreditAccount = new CreditAccount(Guid.NewGuid(), customerId);
             var creditAmount = new Money(
                 creditAmountMinorUnits ?? Payment.Amount.MinorUnits);
-            if (creditAmount.MinorUnits > 0)
+            if (paymentPurpose == PaymentPurposeType.CreditTopUp)
+            {
+                CreditAccount.Credit(
+                    Payment.Id, Payment.Amount, Now.AddMinutes(-8),
+                    "Test original top-up");
+                if (creditAmount.MinorUnits < Payment.Amount.MinorUnits)
+                {
+                    CreditAccount.Debit(
+                        Guid.NewGuid(),
+                        new Money(Payment.Amount.MinorUnits - creditAmount.MinorUnits),
+                        Now.AddMinutes(-7), "Prior synthetic spend");
+                }
+                else if (creditAmount.MinorUnits > Payment.Amount.MinorUnits)
+                {
+                    CreditAccount.Credit(
+                        Guid.NewGuid(),
+                        new Money(creditAmount.MinorUnits - Payment.Amount.MinorUnits),
+                        Now.AddMinutes(-7), "Independent synthetic credit");
+                }
+            }
+            else if (creditAmount.MinorUnits > 0)
             {
                 CreditAccount.Credit(
                     Guid.NewGuid(),

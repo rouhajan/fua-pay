@@ -427,7 +427,7 @@
         <div class="data-panel-header">
             <div>
                 <h2>ČSOB reconciliation</h2>
-                <p>Read-only provozní dohled. Finanční stav nelze z tohoto přehledu ručně potvrdit.</p>
+                <p>Read-only provozní dohled. Finanční stav nelze z tohoto přehledu ručně potvrdit. RequiresAttention označuje potřebu ruční kontroly, i po dokončení automatického zpracování.</p>
             </div>
             <span>@Model.ReconciliationItems.Count otevřených</span>
         </div>
@@ -452,7 +452,7 @@
                         <td><code>@item.ProviderReference</code></td>
                         <td>@item.State</td>
                         <td>@item.AttemptCount</td>
-                        <td>@DashboardDisplay.FormatDate(item.NextAttemptAt)</td>
+                        <td>@(item.State == PaymentReconciliationState.RequiresAttention ? "—" : DashboardDisplay.FormatDate(item.NextAttemptAt))</td>
                         <td>@(item.LastGatewayPaymentStatus?.ToString() ?? "—")</td>
                         <td><code>@(item.CorrelationId?.ToString() ?? "—")</code></td>
                     </tr>

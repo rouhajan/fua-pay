@@ -5,26 +5,32 @@ using FuaPay.Web.Modules.Payments.Domain;
 
 namespace FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 
-public sealed class CsobPaymentReconciliationService :
+internal sealed class CsobPaymentReconciliationService :
     ICsobPaymentReconciliationService
 {
-    private readonly ICsobGatewayClient _gatewayClient;
+    private readonly ICsobVerifiedStatusClient _gatewayClient;
+    private readonly ICsobPaidEvidenceStore _paidEvidence;
+    private readonly ICsobPaymentMutationFence _mutationFence;
+    private readonly ICsobPaymentCommitReader _commitReader;
     private readonly IPaymentRepository _paymentRepository;
     private readonly IPaymentInitiationRepository _initiationRepository;
     private readonly ICsobVerifiedReturnEvidenceReader _returnEvidenceReader;
     private readonly ICsobExpiryCorrectionGuard _expiryCorrectionGuard;
-    private readonly IPaymentSettlementService _settlementService;
+    private readonly ICsobClaimedPaymentSettlement _settlementService;
     private readonly IApplicationTransaction _transaction;
     private readonly TimeProvider _timeProvider;
     private readonly IAuditTrail _auditTrail;
 
     public CsobPaymentReconciliationService(
-        ICsobGatewayClient gatewayClient,
+        ICsobVerifiedStatusClient gatewayClient,
+        ICsobPaidEvidenceStore paidEvidence,
+        ICsobPaymentMutationFence mutationFence,
+        ICsobPaymentCommitReader commitReader,
         IPaymentRepository paymentRepository,
         IPaymentInitiationRepository initiationRepository,
         ICsobVerifiedReturnEvidenceReader returnEvidenceReader,
         ICsobExpiryCorrectionGuard expiryCorrectionGuard,
-        IPaymentSettlementService settlementService,
+        ICsobClaimedPaymentSettlement settlementService,
         IApplicationTransaction transaction,
         TimeProvider timeProvider,
         IAuditTrail auditTrail)
@@ -40,6 +46,9 @@ public sealed class CsobPaymentReconciliationService :
         ArgumentNullException.ThrowIfNull(auditTrail);
 
         _gatewayClient = gatewayClient;
+        _paidEvidence = paidEvidence;
+        _mutationFence = mutationFence;
+        _commitReader = commitReader;
         _paymentRepository = paymentRepository;
         _initiationRepository = initiationRepository;
         _returnEvidenceReader = returnEvidenceReader;
@@ -51,10 +60,12 @@ public sealed class CsobPaymentReconciliationService :
     }
 
     public async Task<CsobPaymentReconciliationResult> ReconcileAsync(
-        Guid paymentId,
-        string payId,
+        CsobPaymentRecoveryClaim claim,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(claim);
+        var paymentId = claim.PaymentId;
+        var payId = claim.ProviderReference;
         if (paymentId == Guid.Empty)
         {
             throw new ArgumentException(
@@ -117,9 +128,17 @@ public sealed class CsobPaymentReconciliationService :
             gatewayPaymentStatus: null,
             gatewayResultCode: null);
 
-        var gatewayStatus = await _gatewayClient.GetStatusAsync(
+        var gatewayStatus = await _gatewayClient.GetVerifiedStatusAsync(
             normalizedPayId,
             cancellationToken);
+        using var operationBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        operationBudget.CancelAfter(CsobLockedClaim.MaximumDecisionAge);
+        var isPaidStatus = gatewayStatus.GetPaidEvidence() is not null;
+        if (!isPaidStatus)
+        {
+            cancellationToken = operationBudget.Token;
+            await EnsureNoPaidConflictAsync(claim, gatewayStatus, cancellationToken);
+        }
 
         if (
             gatewayStatus.ResultCode == 130 &&
@@ -127,12 +146,16 @@ public sealed class CsobPaymentReconciliationService :
         {
             return payment.Status == PaymentStatus.Created
                 ? await RecoverExpiredInitializationAsync(
+                    claim,
+                    gatewayStatus,
                     payment,
                     normalizedPayId,
                     gatewayStatus.ResultCode,
                     gatewayStatus.PaymentStatus,
                     cancellationToken)
                 : await ChangeTerminalStateAsync(
+                    claim,
+                    gatewayStatus,
                     payment.Id,
                     normalizedPayId,
                     PaymentStatus.Expired,
@@ -150,7 +173,6 @@ public sealed class CsobPaymentReconciliationService :
                 gatewayStatus.ResultCode);
         }
 
-        var isPaidStatus = gatewayStatus.PaymentStatus is 7 or 8;
         if (
             payment.Status == PaymentStatus.Created &&
             (isPaidStatus || gatewayStatus.PaymentStatus is 2 or 3 or 4 or 6))
@@ -165,7 +187,8 @@ public sealed class CsobPaymentReconciliationService :
             if (
                 currentPayment is null ||
                 (currentPayment.Status != PaymentStatus.Pending &&
-                    !(isPaidStatus && currentPayment.Status == PaymentStatus.Succeeded)) ||
+                    !(isPaidStatus && currentPayment.Status is PaymentStatus.Succeeded or
+                        PaymentStatus.Cancelled or PaymentStatus.Failed or PaymentStatus.Expired)) ||
                 !HasInitializationBinding(currentPayment, initiation, paymentId, normalizedPayId))
             {
                 throw CreateInitializationConflictException(
@@ -180,6 +203,8 @@ public sealed class CsobPaymentReconciliationService :
         if (payment.Status == PaymentStatus.Created)
         {
             return await RecoverInitializationAsync(
+                    claim,
+                    gatewayStatus,
                 payment,
                 normalizedPayId,
                 gatewayStatus.ResultCode,
@@ -192,6 +217,8 @@ public sealed class CsobPaymentReconciliationService :
             if (verifiedExpiry is not null)
             {
                 return await ChangeTerminalStateAsync(
+                    claim,
+                    gatewayStatus,
                     payment.Id,
                     normalizedPayId,
                     PaymentStatus.Expired,
@@ -209,6 +236,8 @@ public sealed class CsobPaymentReconciliationService :
                 gatewayStatus.ResultCode,
                 gatewayStatus.PaymentStatus),
             3 => await ChangeTerminalStateAsync(
+                    claim,
+                    gatewayStatus,
                 payment.Id,
                 normalizedPayId,
                 PaymentStatus.Cancelled,
@@ -216,18 +245,15 @@ public sealed class CsobPaymentReconciliationService :
                 gatewayStatus.PaymentStatus,
                 cancellationToken),
             6 => await ChangeTerminalStateAsync(
+                    claim,
+                    gatewayStatus,
                 payment.Id,
                 normalizedPayId,
                 PaymentStatus.Failed,
                 gatewayStatus.ResultCode,
                 gatewayStatus.PaymentStatus,
                 cancellationToken),
-            7 or 8 => await SettleAsync(
-                payment,
-                normalizedPayId,
-                gatewayStatus.ResultCode,
-                gatewayStatus.PaymentStatus,
-                cancellationToken),
+            7 or 8 => await SettleAsync(payment, claim, gatewayStatus, cancellationToken),
             5 or 9 or 10 => throw CreateUnsupportedLifecycleException(
                 payment,
                 gatewayStatus.PaymentStatus,
@@ -240,6 +266,27 @@ public sealed class CsobPaymentReconciliationService :
                 gatewayStatus.ResultCode)
         };
     }
+
+
+    private async Task EnsureNoPaidConflictAsync(
+        CsobPaymentRecoveryClaim claim,
+        CsobVerifiedStatusObservation observation,
+        CancellationToken cancellationToken)
+    {
+        var allowed = await _transaction.ExecuteTopLevelAsync(
+            async ct => await _mutationFence.LockAsync(claim, observation, _timeProvider, ct) is not null,
+            cancellationToken);
+        if (!allowed)
+        {
+            throw CreatePaidEvidenceConflict(observation);
+        }
+    }
+
+    private static CsobPaymentRequiresAttentionException CreatePaidEvidenceConflict(
+        CsobVerifiedStatusObservation observation) => new(
+        "ČSOB pozorování není slučitelné s trvalou placenou evidencí.",
+        observation.PaymentStatus,
+        observation.ResultCode);
 
     private async Task<Payment?> ResolveMixedInitializationReadAsync(
         Payment? payment,
@@ -258,6 +305,24 @@ public sealed class CsobPaymentReconciliationService :
         }
 
         return payment;
+    }
+
+    private async Task<(Payment Payment, PaymentInitiation Initiation)> ReloadCreatedBindingAsync(
+        Guid paymentId,
+        string payId,
+        CsobVerifiedStatusObservation observation,
+        CancellationToken cancellationToken)
+    {
+        var payment = await _paymentRepository.FindByIdAsync(paymentId, cancellationToken)
+            ?? throw new PaymentProviderReferenceNotFoundException(PaymentProvider.Csob, payId);
+        var initiation = await _initiationRepository.FindByPaymentIdAsync(paymentId, cancellationToken);
+        if (payment.Status != PaymentStatus.Created || initiation is null ||
+            !HasInitializationBinding(payment, initiation, paymentId, payId))
+        {
+            throw CreateInitializationConflictException(payment, observation.PaymentStatus, observation.ResultCode);
+        }
+
+        return (payment, initiation);
     }
 
     private static bool HasInitializationBinding(
@@ -281,7 +346,8 @@ public sealed class CsobPaymentReconciliationService :
             PaymentStatus.Created =>
                 initiation.State == PaymentInitiationState.Uncertain &&
                 string.Equals(initiation.ObservedProviderReference, payId, StringComparison.Ordinal),
-            PaymentStatus.Pending or PaymentStatus.Succeeded or PaymentStatus.Expired =>
+            PaymentStatus.Pending or PaymentStatus.Succeeded or PaymentStatus.Expired or
+                PaymentStatus.Cancelled or PaymentStatus.Failed =>
                 initiation.State == PaymentInitiationState.Initialized &&
                 string.Equals(payment.ProviderReference, payId, StringComparison.Ordinal),
             _ => false
@@ -290,6 +356,8 @@ public sealed class CsobPaymentReconciliationService :
 
     private async Task<CsobPaymentReconciliationResult>
         RecoverInitializationAsync(
+            CsobPaymentRecoveryClaim claim,
+            CsobVerifiedStatusObservation observation,
             Payment payment,
             string payId,
             int gatewayResultCode,
@@ -309,7 +377,7 @@ public sealed class CsobPaymentReconciliationService :
         try
         {
             // The web request may have completed initialization during payment/status.
-            return await _transaction.ExecuteAsync(
+            var result = await _transaction.ExecuteTopLevelAsync<CsobPaymentReconciliationResult?>(
                 async ct =>
                 {
                     var currentPayment =
@@ -351,6 +419,21 @@ public sealed class CsobPaymentReconciliationService :
                             StateChanged: false);
                     }
 
+                    if (!await _mutationFence.LockCreatedBindingAsync(payment.Id, ct))
+                    {
+                        throw new PaymentConcurrencyException(payment.Id);
+                    }
+
+                    (currentPayment, currentInitiation) = await ReloadCreatedBindingAsync(payment.Id, payId, observation, ct);
+
+                    var locked = await _mutationFence.LockAsync(claim, observation, _timeProvider, ct);
+                    if (locked is null)
+                    {
+                        return null;
+                    }
+
+                    using var deadline = locked.CreateMutationDeadline(ct);
+                    ct = deadline.Token;
                     var verifiedAt = _timeProvider.GetUtcNow();
                     currentPayment.MarkPending(payId, verifiedAt);
                     currentInitiation.RecoverObservedInitialization(
@@ -373,6 +456,7 @@ public sealed class CsobPaymentReconciliationService :
                         currentInitiation,
                         ct);
 
+                    locked.RequireCurrent();
                     return new CsobPaymentReconciliationResult(
                         currentPayment.Id,
                         currentPayment.Status,
@@ -381,6 +465,7 @@ public sealed class CsobPaymentReconciliationService :
                         StateChanged: true);
                 },
                 cancellationToken);
+            return result ?? throw CreatePaidEvidenceConflict(observation);
         }
         catch (PaymentConcurrencyException)
         {
@@ -411,6 +496,8 @@ public sealed class CsobPaymentReconciliationService :
 
     private async Task<CsobPaymentReconciliationResult>
         RecoverExpiredInitializationAsync(
+            CsobPaymentRecoveryClaim claim,
+            CsobVerifiedStatusObservation observation,
             Payment payment,
             string payId,
             int gatewayResultCode,
@@ -419,7 +506,7 @@ public sealed class CsobPaymentReconciliationService :
     {
         try
         {
-            return await _transaction.ExecuteAsync(
+            var result = await _transaction.ExecuteTopLevelAsync<CsobPaymentReconciliationResult?>(
                 async ct =>
                 {
                     var currentPayment =
@@ -462,6 +549,24 @@ public sealed class CsobPaymentReconciliationService :
                             StateChanged: false);
                     }
 
+                    if (currentPayment.Status == PaymentStatus.Created)
+                    {
+                        if (!await _mutationFence.LockCreatedBindingAsync(payment.Id, ct))
+                        {
+                            throw new PaymentConcurrencyException(payment.Id);
+                        }
+
+                        (currentPayment, currentInitiation) = await ReloadCreatedBindingAsync(payment.Id, payId, observation, ct);
+                    }
+
+                    var locked = await _mutationFence.LockAsync(claim, observation, _timeProvider, ct);
+                    if (locked is null)
+                    {
+                        return null;
+                    }
+
+                    using var deadline = locked.CreateMutationDeadline(ct);
+                    ct = deadline.Token;
                     var expiredAt = _timeProvider.GetUtcNow();
 
                     if (currentPayment.Status == PaymentStatus.Pending)
@@ -480,6 +585,7 @@ public sealed class CsobPaymentReconciliationService :
                                 ct);
                         }
 
+                        locked.RequireCurrent();
                         return new CsobPaymentReconciliationResult(
                             currentPayment.Id,
                             currentPayment.Status,
@@ -517,6 +623,7 @@ public sealed class CsobPaymentReconciliationService :
                         currentInitiation,
                         ct);
 
+                    locked.RequireCurrent();
                     return new CsobPaymentReconciliationResult(
                         currentPayment.Id,
                         currentPayment.Status,
@@ -525,6 +632,7 @@ public sealed class CsobPaymentReconciliationService :
                         StateChanged: true);
                 },
                 cancellationToken);
+            return result ?? throw CreatePaidEvidenceConflict(observation);
         }
         catch (PaymentConcurrencyException)
         {
@@ -536,6 +644,14 @@ public sealed class CsobPaymentReconciliationService :
                 await _initiationRepository.FindByPaymentIdAsync(
                     payment.Id,
                     cancellationToken);
+
+            if (persistedPayment is { Status: PaymentStatus.Pending } &&
+                HasInitializationBinding(persistedPayment, persistedInitiation, payment.Id, payId))
+            {
+                return await ChangeTerminalStateAsync(
+                    claim, observation, payment.Id, payId, PaymentStatus.Expired,
+                    gatewayResultCode, gatewayPaymentStatus, cancellationToken);
+            }
 
             if (
                 persistedPayment is { Status: PaymentStatus.Expired } &&
@@ -555,38 +671,106 @@ public sealed class CsobPaymentReconciliationService :
 
     private async Task<CsobPaymentReconciliationResult> SettleAsync(
         Payment payment,
-        string payId,
-        int gatewayResultCode,
-        int gatewayPaymentStatus,
+        CsobPaymentRecoveryClaim claim,
+        CsobVerifiedStatusObservation observation,
         CancellationToken cancellationToken)
     {
-        if (
-            payment.Status != PaymentStatus.Pending &&
-            payment.Status != PaymentStatus.Succeeded)
+        var paid = observation.GetPaidEvidence() ?? throw CreatePaidEvidenceConflict(observation);
+        CsobPaidEvidenceState? persisted;
+        try
         {
-            throw CreateLifecycleConflictException(
-                payment,
-                gatewayPaymentStatus,
-                gatewayResultCode);
+            persisted = await _paidEvidence.RecordAsync(payment.Id, paid, cancellationToken);
+        }
+        catch (ApplicationCommitOutcomeUnknownException)
+        {
+            persisted = await ReadCommitAsync(
+                ct => _commitReader.ReadEvidenceAsync(claim, ct), observation, cancellationToken);
+            if (persisted is null)
+            {
+                // The locked readback proved there is no committed evidence.
+                // A later claim must obtain its own fresh gateway status.
+                throw new CsobVerifiedStatusExpiredException();
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            throw CreatePaidEvidenceConflict(observation);
         }
 
-        var changed = await _settlementService.CompleteAsync(
-            new VerifiedPaymentConfirmation(
-                PaymentProvider.Csob,
-                payId,
-                payment.Amount),
-            cancellationToken);
+        if (persisted.UnresolvedConflict is not null ||
+            persisted.FirstEvidence.PaymentId != payment.Id ||
+            persisted.FirstEvidence.Observation.ProviderReference != paid.ProviderReference ||
+            persisted.FirstEvidence.Observation.GatewayIdentity != paid.GatewayIdentity ||
+            persisted.FirstEvidence.Observation.GatewayKeyFingerprint != paid.GatewayKeyFingerprint)
+        {
+            throw CreatePaidEvidenceConflict(observation);
+        }
+
+        bool? changed;
+        try
+        {
+            changed = await _settlementService.CompleteAsync(
+                new VerifiedPaymentConfirmation(PaymentProvider.Csob, claim.ProviderReference, payment.Amount),
+                claim,
+                observation,
+                _mutationFence,
+                _timeProvider,
+                cancellationToken);
+        }
+        catch (ApplicationCommitOutcomeUnknownException)
+        {
+            var outcome = await ReadCommitAsync(
+                ct => _commitReader.ReadSettlementAsync(claim, ct), observation, cancellationToken);
+            changed = outcome switch
+            {
+                CsobSettlementCommitState.Committed => true,
+                CsobSettlementCommitState.RolledBack => throw new CsobVerifiedStatusExpiredException(),
+                _ => throw CreatePaidEvidenceConflict(observation)
+            };
+        }
+
+        if (changed is false)
+        {
+            // A restarted worker may see Succeeded after the prior worker
+            // died or lost its commit acknowledgement. Recheck its exact effects.
+            var outcome = await ReadCommitAsync(
+                ct => _commitReader.ReadSettlementAsync(claim, ct), observation, cancellationToken);
+            if (outcome != CsobSettlementCommitState.Committed)
+            {
+                throw CreatePaidEvidenceConflict(observation);
+            }
+        }
 
         return new CsobPaymentReconciliationResult(
             payment.Id,
             PaymentStatus.Succeeded,
-            gatewayPaymentStatus,
-            gatewayResultCode,
-            changed);
+            observation.PaymentStatus,
+            observation.ResultCode,
+            changed ?? throw CreatePaidEvidenceConflict(observation));
+    }
+
+    private static async Task<T> ReadCommitAsync<T>(
+        Func<CancellationToken, Task<T>> read,
+        CsobVerifiedStatusObservation observation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await read(cancellationToken);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new CsobPaymentRequiresAttentionException(
+                "Výsledek databázového commitu nelze bezpečně ověřit.",
+                observation.PaymentStatus,
+                observation.ResultCode);
+        }
     }
 
     private async Task<CsobPaymentReconciliationResult>
         ChangeTerminalStateAsync(
+            CsobPaymentRecoveryClaim claim,
+            CsobVerifiedStatusObservation observation,
             Guid paymentId,
             string payId,
             PaymentStatus targetStatus,
@@ -597,9 +781,17 @@ public sealed class CsobPaymentReconciliationService :
     {
         try
         {
-            return await _transaction.ExecuteAsync(
+            var result = await _transaction.ExecuteTopLevelAsync<CsobPaymentReconciliationResult?>(
                 async ct =>
                 {
+                    var locked = await _mutationFence.LockAsync(claim, observation, _timeProvider, ct);
+                    if (locked is null)
+                    {
+                        return null;
+                    }
+
+                    using var deadline = locked.CreateMutationDeadline(ct);
+                    ct = deadline.Token;
                     var payment =
                         await _paymentRepository
                             .FindByProviderReferenceAsync(
@@ -642,6 +834,7 @@ public sealed class CsobPaymentReconciliationService :
                             gatewayResultCode);
                     }
 
+                    locked.RequireCurrent();
                     var occurredAt = _timeProvider.GetUtcNow();
                     bool changed;
 
@@ -700,6 +893,7 @@ public sealed class CsobPaymentReconciliationService :
                         await _paymentRepository.SaveAsync(payment, ct);
                     }
 
+                    locked.RequireCurrent();
                     return new CsobPaymentReconciliationResult(
                         payment.Id,
                         payment.Status,
@@ -708,6 +902,7 @@ public sealed class CsobPaymentReconciliationService :
                         changed);
                 },
                 cancellationToken);
+            return result ?? throw CreatePaidEvidenceConflict(observation);
         }
         catch (PaymentConcurrencyException)
         {
