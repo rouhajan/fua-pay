@@ -886,14 +886,14 @@ internal sealed class EfCsobPaymentRecoveryRepository :
             (int)PaymentReconciliationState.RequiresAttention
         };
 
+        // An unresolved evidence conflict needs operator review even if the
+        // scheduler has already completed the row or another worker owns it.
         return await (
             from recovery in _dbContext.CsobPaymentRecoveries.AsNoTracking()
             join initiation in _dbContext.PaymentInitiations.AsNoTracking()
                 on recovery.PaymentId equals initiation.PaymentId
                 into initiations
             from initiation in initiations.DefaultIfEmpty()
-            // An unresolved evidence conflict needs operator review even if the
-            // scheduler has already completed the row or another worker owns it.
             where openStates.Contains(recovery.State) || recovery.PaidEvidenceConflictReason.HasValue
             orderby
                 (recovery.State == (int)PaymentReconciliationState.RequiresAttention ||
