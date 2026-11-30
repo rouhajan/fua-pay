@@ -921,6 +921,267 @@ public sealed class CsobIntegratedPaidEvidencePersistenceTests(WebApplicationFac
         }
     }
 
+    [Theory]
+    [InlineData(true, 0, 6)]
+    [InlineData(false, 0, 1)]
+    [InlineData(false, 130, 6)]
+    public async Task NonpaidMutation_CommitUsesRemainingLeaseBudget(
+        bool initialized, int resultCode, int status)
+    {
+        var scenario = Scenario.Create(PaymentPurposeType.CreditTopUp);
+        using var keys = new TestCsobKeys();
+        var clock = new TestClock(ObservedAt);
+        using var bank = new Bank(keys, scenario.PayId, status, resultCode: resultCode);
+        using var http = new HttpClient(bank, disposeHandler: false)
+        {
+            BaseAddress = keys.Configuration.ApiBaseUri
+        };
+
+        try
+        {
+            await SeedAsync(scenario, initialized);
+            CsobPaymentRecoveryClaim claim;
+            int auditCount;
+            await using (var seed = factory.Services.CreateAsyncScope())
+            {
+                var services = seed.ServiceProvider;
+                claim = await CsobReconciliationTestSetup.SeedClaimAsync(
+                    services, scenario.PaymentId, scenario.PayId, ObservedAt);
+                var db = services.GetRequiredService<FuaPayDbContext>();
+                Assert.Equal(1, await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"UPDATE payments.csob_payment_reconciliation SET lease_expires_at = {ObservedAt.AddSeconds(2)} WHERE payment_id = {scenario.PaymentId}"));
+                auditCount = await CountAsync(services,
+                    $"SELECT count(*)::int AS \"Value\" FROM audit.events WHERE entity_type = 'payment' AND entity_id = {scenario.PaymentId.ToString()}");
+            }
+
+            var fault = new CommitDeadlineProbe();
+            using var hooked = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+                services.ConfigureDbContext<FuaPayDbContext>(options => options.AddInterceptors(fault))));
+            Exception? outcome;
+            await using (var scope = hooked.Services.CreateAsyncScope())
+            {
+                var service = CsobReconciliationTestSetup.CreateReconciliation(
+                    scope.ServiceProvider, keys.Client(http, clock), clock);
+                fault.Armed = true;
+                outcome = await Record.ExceptionAsync(() => service.ReconcileAsync(claim));
+            }
+
+            Assert.Equal(1, bank.Calls);
+            Assert.Equal(1, fault.Probes);
+            await using var final = factory.Services.CreateAsyncScope();
+            var readback = final.ServiceProvider;
+            var payment = Assert.IsType<Payment>(await readback.GetRequiredService<IPaymentRepository>()
+                .FindByIdAsync(scenario.PaymentId));
+            var initiation = Assert.IsType<PaymentInitiation>(await readback
+                .GetRequiredService<IPaymentInitiationRepository>().FindByPaymentIdAsync(scenario.PaymentId));
+
+            Assert.True(fault.Cancelled,
+                "The nonpaid mutation commit must use the remaining lease budget, not the longer outer budget.");
+            Assert.IsAssignableFrom<OperationCanceledException>(outcome);
+            Assert.Equal(initialized ? PaymentStatus.Pending : PaymentStatus.Created, payment.Status);
+            Assert.Equal(initialized ? scenario.PayId : null, payment.ProviderReference);
+            Assert.Equal(initialized ? PaymentInitiationState.Initialized : PaymentInitiationState.Uncertain,
+                initiation.State);
+            Assert.Equal(initialized ? null : scenario.PayId, initiation.ObservedProviderReference);
+            Assert.Equal(auditCount, await CountAsync(readback,
+                $"SELECT count(*)::int AS \"Value\" FROM audit.events WHERE entity_type = 'payment' AND entity_id = {scenario.PaymentId.ToString()}"));
+            await AssertPaymentEffectsAsync(readback, scenario, settled: false);
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
+    [Theory]
+    [InlineData(-1, -2)]
+    [InlineData(int.MaxValue, int.MinValue)]
+    public async Task SignedUnknownDiagnostic_RemainsDurableAndNeverAuthorizesSettlement(
+        int resultCode, int status)
+    {
+        var scenario = Scenario.Create(PaymentPurposeType.CreditTopUp);
+        using var keys = new TestCsobKeys();
+        var clock = new TestClock(ObservedAt);
+        try
+        {
+            await SeedAsync(scenario);
+            CsobPaymentRecoveryClaim claim;
+            CsobPaidEvidence first;
+            await using (var seed = factory.Services.CreateAsyncScope())
+            {
+                var services = seed.ServiceProvider;
+                claim = await CsobReconciliationTestSetup.SeedClaimAsync(
+                    services, scenario.PaymentId, scenario.PayId, ObservedAt);
+                using var bank = new Bank(keys, scenario.PayId, 7);
+                using var http = new HttpClient(bank, disposeHandler: false) { BaseAddress = keys.Configuration.ApiBaseUri };
+                var observation = await keys.Client(http, clock).GetVerifiedStatusAsync(scenario.PayId);
+                first = (await services.GetRequiredService<ICsobPaidEvidenceStore>().RecordAsync(
+                    scenario.PaymentId, Assert.IsType<CsobVerifiedPaidStatus>(observation.GetPaidEvidence()))).FirstEvidence;
+            }
+
+            clock.Now = ObservedAt.AddSeconds(1);
+            using var unknownBank = new Bank(keys, scenario.PayId, status, resultCode: resultCode);
+            using var unknownHttp = new HttpClient(unknownBank, disposeHandler: false) { BaseAddress = keys.Configuration.ApiBaseUri };
+            await using (var observe = factory.Services.CreateAsyncScope())
+            {
+                var service = CsobReconciliationTestSetup.CreateReconciliation(
+                    observe.ServiceProvider, keys.Client(unknownHttp, clock), clock);
+                await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(() => service.ReconcileAsync(claim));
+            }
+
+            Assert.Equal(1, unknownBank.Calls);
+            await using var final = factory.Services.CreateAsyncScope();
+            var readback = final.ServiceProvider;
+            var evidence = Assert.IsType<CsobPaidEvidenceState>(await readback.GetRequiredService<ICsobPaidEvidenceStore>()
+                .FindAsync(scenario.PaymentId));
+            Assert.Equal(first, evidence.FirstEvidence);
+            var conflict = Assert.IsType<CsobPaidEvidenceConflict>(evidence.UnresolvedConflict);
+            Assert.Equal(CsobPaidEvidenceConflictReason.ContradictoryVerifiedStatus, conflict.Reason);
+            Assert.Equal<int?>(resultCode, conflict.ResultCode);
+            Assert.Equal<int?>(status, conflict.PaymentStatus);
+            await AssertPaymentBindingAsync(readback, scenario, PaymentStatus.Pending);
+            await AssertPaymentEffectsAsync(readback, scenario, settled: false);
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
+    [Fact]
+    public async Task HistoricalRandomNotificationIdentity_RequiresReviewWithoutDuplicatingEffects()
+    {
+        var scenario = Scenario.Create(PaymentPurposeType.CreditTopUp);
+        using var keys = new TestCsobKeys();
+        var clock = new TestClock(ObservedAt);
+        using var bank = new Bank(keys, scenario.PayId, 8);
+        using var http = new HttpClient(bank, disposeHandler: false) { BaseAddress = keys.Configuration.ApiBaseUri };
+        var legacyNotificationId = Guid.NewGuid();
+
+        try
+        {
+            await SeedAsync(scenario);
+            CsobPaymentRecoveryClaim claim;
+            await using (var setup = factory.Services.CreateAsyncScope())
+            {
+                var services = setup.ServiceProvider;
+                claim = await CsobReconciliationTestSetup.SeedClaimAsync(
+                    services, scenario.PaymentId, scenario.PayId, ObservedAt);
+                var reconciler = CsobReconciliationTestSetup.CreateReconciliation(
+                    services, keys.Client(http, clock), clock);
+                Assert.True((await reconciler.ReconcileAsync(claim)).StateChanged);
+                await AssertPaymentEffectsAsync(services, scenario, settled: true);
+
+                // Model the historical random-ID notification only in this isolated fixture.
+                Assert.Equal(1, await services.GetRequiredService<FuaPayDbContext>().Database.ExecuteSqlInterpolatedAsync(
+                    $"UPDATE notifications.outbox SET id = {legacyNotificationId} WHERE id = {scenario.PaymentId}"));
+            }
+
+            await using (var retry = factory.Services.CreateAsyncScope())
+            {
+                var services = retry.ServiceProvider;
+                var reconciler = CsobReconciliationTestSetup.CreateReconciliation(
+                    services, keys.Client(http, clock), clock);
+                await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(() => reconciler.ReconcileAsync(claim));
+                Assert.Equal(CsobSettlementCommitState.Indeterminate,
+                    await services.GetRequiredService<ICsobPaymentCommitReader>().ReadSettlementAsync(claim, CancellationToken.None));
+            }
+
+            Assert.Equal(2, bank.Calls);
+            await using var final = factory.Services.CreateAsyncScope();
+            var readback = final.ServiceProvider;
+            await AssertPaymentBindingAsync(readback, scenario, PaymentStatus.Succeeded);
+            await AssertPaymentEffectsAsync(readback, scenario, settled: true);
+            Assert.Equal(1, await CountAsync(readback,
+                $"SELECT count(*)::int AS \"Value\" FROM notifications.outbox WHERE id = {legacyNotificationId}"));
+            Assert.Equal(0, await CountAsync(readback,
+                $"SELECT count(*)::int AS \"Value\" FROM notifications.outbox WHERE id = {scenario.PaymentId}"));
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, 0, 6, PaymentStatus.Failed)]
+    [InlineData(false, 0, 1, PaymentStatus.Pending)]
+    [InlineData(false, 130, 6, PaymentStatus.Expired)]
+    public async Task NonpaidMutation_LostCommitAcknowledgementDoesNotRepeatCommittedEffects(
+        bool initialized, int resultCode, int status, PaymentStatus expectedStatus)
+    {
+        var scenario = Scenario.Create(PaymentPurposeType.CreditTopUp);
+        using var keys = new TestCsobKeys();
+        var clock = new TestClock(ObservedAt);
+        using var bank = new Bank(keys, scenario.PayId, status, resultCode: resultCode);
+        using var http = new HttpClient(bank, disposeHandler: false)
+        {
+            BaseAddress = keys.Configuration.ApiBaseUri
+        };
+
+        try
+        {
+            await SeedAsync(scenario, initialized);
+            CsobPaymentRecoveryClaim claim;
+            await using (var seed = factory.Services.CreateAsyncScope())
+            {
+                claim = await CsobReconciliationTestSetup.SeedClaimAsync(
+                    seed.ServiceProvider, scenario.PaymentId, scenario.PayId, ObservedAt);
+            }
+
+            // The first commit checks for evidence conflicts. The second commit
+            // performs the nonpaid mutation; this fault runs after its real COMMIT.
+            var fault = new CommitFault(2);
+            using var hooked = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+                services.ConfigureDbContext<FuaPayDbContext>(options => options.AddInterceptors(fault))));
+            await using (var scope = hooked.Services.CreateAsyncScope())
+            {
+                var service = CsobReconciliationTestSetup.CreateReconciliation(
+                    scope.ServiceProvider, keys.Client(http, clock), clock);
+                fault.Armed = true;
+                Assert.NotNull(await Record.ExceptionAsync(() => service.ReconcileAsync(claim)));
+            }
+
+            Assert.Equal(1, fault.Injections);
+            Assert.Equal(1, bank.Calls);
+            int auditCount;
+            await using (var committed = factory.Services.CreateAsyncScope())
+            {
+                var services = committed.ServiceProvider;
+                await AssertPaymentBindingAsync(services, scenario, expectedStatus);
+                await AssertPaymentEffectsAsync(services, scenario, settled: false);
+                auditCount = await CountAsync(services,
+                    $"SELECT count(*)::int AS \"Value\" FROM audit.events WHERE entity_type = 'payment' AND entity_id = {scenario.PaymentId.ToString()}");
+            }
+
+            using var retryBank = new Bank(keys, scenario.PayId, status, resultCode: resultCode);
+            using var retryHttp = new HttpClient(retryBank, disposeHandler: false)
+            {
+                BaseAddress = keys.Configuration.ApiBaseUri
+            };
+            await using (var retry = factory.Services.CreateAsyncScope())
+            {
+                var service = CsobReconciliationTestSetup.CreateReconciliation(
+                    retry.ServiceProvider, keys.Client(retryHttp, clock), clock);
+                var result = await service.ReconcileAsync(claim);
+                Assert.Equal(expectedStatus, result.PaymentStatus);
+                Assert.False(result.StateChanged);
+            }
+
+            Assert.Equal(1, retryBank.Calls);
+            await using var final = factory.Services.CreateAsyncScope();
+            var readback = final.ServiceProvider;
+            await AssertPaymentBindingAsync(readback, scenario, expectedStatus);
+            await AssertPaymentEffectsAsync(readback, scenario, settled: false);
+            Assert.Equal(auditCount, await CountAsync(readback,
+                $"SELECT count(*)::int AS \"Value\" FROM audit.events WHERE entity_type = 'payment' AND entity_id = {scenario.PaymentId.ToString()}"));
+        }
+        finally
+        {
+            await DeleteAsync(scenario);
+        }
+    }
+
     private static async Task<CsobPaidEvidence> AssertEvidenceAsync(IServiceProvider services, Scenario scenario, int status)
     {
         var state = Assert.IsType<CsobPaidEvidenceState>(
@@ -1115,7 +1376,7 @@ public sealed class CsobIntegratedPaidEvidencePersistenceTests(WebApplicationFac
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private sealed class Bank(TestCsobKeys keys, string payId, int status, bool held = false) : HttpMessageHandler
+    private sealed class Bank(TestCsobKeys keys, string payId, int status, bool held = false, int resultCode = 0) : HttpMessageHandler
     {
         public int Calls { get; private set; }
         public TaskCompletionSource Requested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1134,7 +1395,7 @@ public sealed class CsobIntegratedPaidEvidencePersistenceTests(WebApplicationFac
                 await Release.Task.WaitAsync(cancellationToken);
             }
 
-            return keys.Status(payId, path[7], 0, status);
+            return keys.Status(payId, path[7], resultCode, status);
         }
     }
 
@@ -1214,6 +1475,38 @@ public sealed class CsobIntegratedPaidEvidencePersistenceTests(WebApplicationFac
                 Injections++;
                 throw new DeliberateRollbackException();
             }, cancellationToken);
+    }
+
+    private sealed class CommitDeadlineProbe : DbTransactionInterceptor
+    {
+        private int _commits;
+        public bool Armed { get; set; }
+        public bool Cancelled { get; private set; }
+        public int Probes { get; private set; }
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(
+            DbTransaction transaction,
+            TransactionEventData eventData,
+            InterceptionResult result,
+            CancellationToken cancellationToken = default)
+        {
+            // First transaction checks conflicts; the second owns the nonpaid mutation.
+            if (Armed && Interlocked.Increment(ref _commits) == 2)
+            {
+                Probes++;
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(4), cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    Cancelled = true;
+                    throw;
+                }
+            }
+
+            return result;
+        }
     }
 
     private sealed class CommitFault(int lostAt, bool beforeCommit = false, Func<Task>? afterCommit = null) : DbTransactionInterceptor
