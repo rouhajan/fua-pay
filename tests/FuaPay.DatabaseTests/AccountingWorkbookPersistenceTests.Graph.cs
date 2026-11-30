@@ -5,6 +5,7 @@ using System.Net;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
+using FuaPay.Web.BuildingBlocks.Application;
 using FuaPay.Web.BuildingBlocks.Domain;
 using FuaPay.Web.BuildingBlocks.Persistence;
 using FuaPay.Web.Modules.Access.Application;
@@ -17,6 +18,7 @@ using FuaPay.Web.Modules.Jobs.Application;
 using FuaPay.Web.Modules.Jobs.Domain;
 using FuaPay.Web.Modules.Payments.Application;
 using FuaPay.Web.Modules.Payments.Domain;
+using FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 using FuaPay.Web.Modules.ServiceUnits.Application;
 using FuaPay.Web.Modules.ServiceUnits.Domain;
 
@@ -156,6 +158,123 @@ public sealed partial class AccountingWorkbookPersistenceTests
         finally
         {
             await DeleteCanonicalGraphAsync(scenario);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkbookPreservesLocalTotalsAndReportsUnresolvedBankEvidence(bool conflict)
+    {
+        var scenario = new ReportGraph(Guid.NewGuid());
+        try
+        {
+            await using (var setup = factory.Services.CreateAsyncScope())
+            {
+                var services = setup.ServiceProvider;
+                await SeedCanonicalGraphAsync(services, scenario, conflictingReturn: false);
+                var at = At(3, 3).AddMinutes(1);
+                var claim = await CsobReconciliationTestSetup.SeedClaimAsync(
+                    services, scenario.Wallet, scenario.WalletRef, at);
+                var store = services.GetRequiredService<ICsobPaidEvidenceStore>();
+                // Synthetic stored-evidence fixture, not a test of bank verification.
+                // The signed gateway and late-worker boundary have their own integration tests.
+                var paid = await store.RecordAsync(scenario.Wallet, new CsobVerifiedPaidStatus(
+                    scenario.WalletRef, CsobPaidStatus.AwaitingSettlement, "20260303120100",
+                    at, at, at, new string('a', 64), new string('b', 64)));
+                Assert.Null(paid.UnresolvedConflict);
+                var transaction = services.GetRequiredService<IApplicationTransaction>();
+                var repository = services.GetRequiredService<ICsobPaymentRecoveryRepository>();
+                Assert.Equal(CsobPaymentRecoveryCompletion.Completed, await transaction.ExecuteAsync(
+                    ct => repository.CompleteClaimAsync(claim, at.AddSeconds(1), 7, 0, ct)));
+
+                if (conflict)
+                {
+                    var recorded = await store.RecordConflictAsync(scenario.Wallet, scenario.WalletRef,
+                        new CsobPaidEvidenceConflict(CsobPaidEvidenceConflictReason.ContradictoryVerifiedStatus,
+                            at.AddSeconds(2), 0, 6));
+                    Assert.Equal(paid.FirstEvidence, recorded.FirstEvidence);
+                    Assert.NotNull(recorded.UnresolvedConflict);
+                }
+            }
+
+            var before = await FinancialFingerprintAsync(scenario);
+            var recoveryBefore = await ReadRecoveryAsync();
+            var writes = new ReportWriteObserver();
+            using var authenticated = CreateApp(scenario.Owner);
+            using var app = authenticated.WithWebHostBuilder(builder => builder
+                .UseSetting("AccountingWorkbook:ClassroomPrintSourceId", scenario.PrintSource.ToString("D"))
+                .ConfigureTestServices(services =>
+                    services.ConfigureDbContext<FuaPayDbContext>(options => options.AddInterceptors(writes))));
+            using var client = CreateClient(app, scenario.Owner);
+            var token = await TokenAsync(client);
+            using var form = new FormUrlEncodedContent([
+                new("WorkbookMonth", "2026-03"), new("__RequestVerificationToken", token)]);
+            using var response = await client.PostAsync(Handler, form);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            using var workbook = new ZipArchive(new MemoryStream(await response.Content.ReadAsByteArrayAsync()));
+            var card = Worksheet(workbook, 1);
+            var summary = Worksheet(workbook, 2);
+            var controls = Worksheet(workbook, 6);
+
+            // A review flag must not erase already recorded local financial history.
+            var total = Assert.Single(card.Rows, row => row.Value("A") is "CELKEM" or "CELKEM DOLOŽENÉ");
+            Assert.Equal(400m, total.Money("E"));
+            Assert.Equal(40m, total.Money("F"));
+            Assert.Equal(360m, total.Money("G"));
+            Assert.Equal(400m, summary.Money("G17"));
+            Assert.Equal(450m, summary.Money("G23"));
+            Assert.Equal(450m, summary.Money("G24"));
+            Assert.Equal(1, writes.AuditWrites);
+            Assert.Empty(writes.OtherWrites);
+            Assert.Equal(before, await FinancialFingerprintAsync(scenario));
+            Assert.Equal(recoveryBefore, await ReadRecoveryAsync());
+
+            if (conflict)
+            {
+                Assert.Contains(controls.Rows, row => row.Value("A") == "RECONCILIATION" &&
+                    row.Value("C").Contains(scenario.Wallet.ToString("D"), StringComparison.Ordinal));
+                Assert.Equal("CELKEM DOLOŽENÉ", total.Value("A"));
+                Assert.Contains("NEÚPLNÉ KARETNÍ PODKLADY", summary.Value("A4"));
+                Assert.Equal("N/A", summary.Value("G12"));
+            }
+            else
+            {
+                Assert.DoesNotContain(controls.Rows, row => row.Value("A") == "RECONCILIATION");
+                Assert.Equal("CELKEM", total.Value("A"));
+                Assert.Equal("", summary.Value("A4"));
+                Assert.Equal(3.60m, summary.Money("G12"));
+            }
+        }
+        finally
+        {
+            try
+            {
+                await using var scope = factory.Services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<FuaPayDbContext>();
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"DELETE FROM audit.events WHERE entity_type = 'payment' AND entity_id = {scenario.Wallet.ToString()}");
+            }
+            finally
+            {
+                await DeleteCanonicalGraphAsync(scenario);
+            }
+        }
+
+        async Task<string> ReadRecoveryAsync()
+        {
+            await using var scope = factory.Services.CreateAsyncScope();
+            var services = scope.ServiceProvider;
+            var db = services.GetRequiredService<FuaPayDbContext>();
+            var row = await db.CsobPaymentRecoveries.AsNoTracking()
+                .SingleAsync(item => item.PaymentId == scenario.Wallet);
+            Assert.Equal((int)PaymentReconciliationState.Completed, row.State);
+            Assert.Equal(conflict, row.PaidEvidenceConflictReason.HasValue);
+            var items = await services.GetRequiredService<IPaymentReconciliationQueries>().ListOpenAsync(20);
+            Assert.Equal(conflict, items.Any(item => item.PaymentId == scenario.Wallet &&
+                item.State == PaymentReconciliationState.RequiresAttention));
+            return System.Text.Json.JsonSerializer.Serialize(row);
         }
     }
 
