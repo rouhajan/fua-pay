@@ -1361,6 +1361,7 @@ public sealed class CsobCardJobSettlementReturnServiceTests
                 Transaction,
                 Audit,
                 Gateway,
+                Gateway,
                 timeProvider);
             Command = new CardJobSettlementReturnCommand(
                 Guid.NewGuid(),
@@ -1877,7 +1878,7 @@ public sealed class CsobCardJobSettlementReturnServiceTests
         }
     }
 
-    private sealed class FakeGateway : ICsobGatewayClient
+    private sealed class FakeGateway : ICsobGatewayClient, ICsobRefundExecution
     {
         public int ReverseCalls { get; private set; }
 
@@ -1939,6 +1940,11 @@ public sealed class CsobCardJobSettlementReturnServiceTests
             CsobPaymentInit payment,
             CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+
+        public Task<CsobPaymentRefundResult> ExecuteAsync(
+            Guid attemptId, Guid settlementReturnId, Guid requestId,
+            string payId, long? amountMinorUnits, CancellationToken cancellationToken = default) =>
+            RefundAsync(payId, amountMinorUnits, cancellationToken);
 
         public Task<CsobPaymentRefundResult> RefundAsync(
             string payId,

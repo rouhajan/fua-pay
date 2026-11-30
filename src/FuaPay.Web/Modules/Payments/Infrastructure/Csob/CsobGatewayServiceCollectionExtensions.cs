@@ -94,6 +94,7 @@ public static class CsobGatewayServiceCollectionExtensions
             return services;
         }
 
+        services.AddScoped<ICsobRefundExecution, CsobRefundExecution>();
         services.AddScoped<CsobPaymentProviderInitiator>();
         if (activateProviderInitiator)
         {
@@ -163,7 +164,8 @@ public static class CsobGatewayServiceCollectionExtensions
                 {
                     AllowAutoRedirect = false
                 })
-            .AddTypedClient<ICsobVerifiedStatusClient, CsobGatewayClient>();
+            .AddTypedClient<ICsobVerifiedStatusClient, CsobGatewayClient>()
+            .AddTypedClient<ICsobVerifiedRefundClient, CsobGatewayClient>();
 
         return services;
     }

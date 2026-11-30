@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 
-public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusClient
+public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusClient, ICsobVerifiedRefundClient
 {
     private const string ApiVersion = "v1.9";
 
@@ -356,6 +356,10 @@ public sealed class CsobGatewayClient : ICsobGatewayClient, ICsobVerifiedStatusC
         long? amountMinorUnits = null,
         CancellationToken cancellationToken = default) =>
         (await ReadRefundAsync(payId, amountMinorUnits, cancellationToken)).Result;
+
+    Task<CsobVerifiedRefundObservation> ICsobVerifiedRefundClient.RefundWithObservationAsync(
+        string payId, long? amountMinorUnits, CancellationToken cancellationToken) =>
+        RefundWithObservationAsync(payId, amountMinorUnits, cancellationToken);
 
     // This records what this application verified for one direct request.
     // The requested amount is not a bank-signed refund amount or replay authority.
