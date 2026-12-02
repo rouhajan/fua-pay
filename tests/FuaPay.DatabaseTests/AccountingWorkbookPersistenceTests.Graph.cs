@@ -162,25 +162,29 @@ public sealed partial class AccountingWorkbookPersistenceTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WorkbookPreservesLocalTotalsAndReportsUnresolvedBankEvidence(bool conflict)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task WorkbookPreservesLocalTotalsAndReportsUnresolvedBankEvidence(bool conflict, bool priorPeriod)
     {
         var scenario = new ReportGraph(Guid.NewGuid());
+        var paymentId = priorPeriod ? scenario.PriorPayment : scenario.Wallet;
+        var payId = priorPeriod ? scenario.PriorRef : scenario.WalletRef;
         try
         {
             await using (var setup = factory.Services.CreateAsyncScope())
             {
                 var services = setup.ServiceProvider;
                 await SeedCanonicalGraphAsync(services, scenario, conflictingReturn: false);
-                var at = At(3, 3).AddMinutes(1);
+                var at = (priorPeriod ? At(2, 12) : At(3, 3)).AddMinutes(1);
                 var claim = await CsobReconciliationTestSetup.SeedClaimAsync(
-                    services, scenario.Wallet, scenario.WalletRef, at);
+                    services, paymentId, payId, at);
                 var store = services.GetRequiredService<ICsobPaidEvidenceStore>();
                 // Synthetic stored-evidence fixture, not a test of bank verification.
                 // The signed gateway and late-worker boundary have their own integration tests.
-                var paid = await store.RecordAsync(scenario.Wallet, new CsobVerifiedPaidStatus(
-                    scenario.WalletRef, CsobPaidStatus.AwaitingSettlement, "20260303120100",
+                var paid = await store.RecordAsync(paymentId, new CsobVerifiedPaidStatus(
+                    payId, CsobPaidStatus.AwaitingSettlement, priorPeriod ? "20260212120100" : "20260303120100",
                     at, at, at, new string('a', 64), new string('b', 64)));
                 Assert.Null(paid.UnresolvedConflict);
                 var transaction = services.GetRequiredService<IApplicationTransaction>();
@@ -190,7 +194,7 @@ public sealed partial class AccountingWorkbookPersistenceTests
 
                 if (conflict)
                 {
-                    var recorded = await store.RecordConflictAsync(scenario.Wallet, scenario.WalletRef,
+                    var recorded = await store.RecordConflictAsync(paymentId, payId,
                         new CsobPaidEvidenceConflict(CsobPaidEvidenceConflictReason.ContradictoryVerifiedStatus,
                             at.AddSeconds(2), 0, 6));
                     Assert.Equal(paid.FirstEvidence, recorded.FirstEvidence);
@@ -223,6 +227,10 @@ public sealed partial class AccountingWorkbookPersistenceTests
             Assert.Equal(400m, total.Money("E"));
             Assert.Equal(40m, total.Money("F"));
             Assert.Equal(360m, total.Money("G"));
+            Assert.Equal(2, card.Rows.Count(row => row.Value("D") == scenario.PriorRef));
+            Assert.Contains(card.Rows, row => row.Value("D") == scenario.PriorRef && row.Money("F") == 15m);
+            Assert.Contains(card.Rows, row => row.Value("D") == scenario.PriorRef && row.Money("F") == 25m);
+            Assert.All(card.Rows.Where(row => row.Value("D") == scenario.PriorRef), row => Assert.Equal(0m, row.Money("E")));
             Assert.Equal(400m, summary.Money("G17"));
             Assert.Equal(450m, summary.Money("G23"));
             Assert.Equal(450m, summary.Money("G24"));
@@ -233,8 +241,8 @@ public sealed partial class AccountingWorkbookPersistenceTests
 
             if (conflict)
             {
-                Assert.Contains(controls.Rows, row => row.Value("A") == "RECONCILIATION" &&
-                    row.Value("C").Contains(scenario.Wallet.ToString("D"), StringComparison.Ordinal));
+                Assert.Single(controls.Rows, row => row.Value("A") == "RECONCILIATION" &&
+                    row.Value("C").Contains(paymentId.ToString("D"), StringComparison.Ordinal));
                 Assert.Equal("CELKEM DOLOŽENÉ", total.Value("A"));
                 Assert.Contains("NEÚPLNÉ KARETNÍ PODKLADY", summary.Value("A4"));
                 Assert.Equal("N/A", summary.Value("G12"));
@@ -254,7 +262,7 @@ public sealed partial class AccountingWorkbookPersistenceTests
                 await using var scope = factory.Services.CreateAsyncScope();
                 var db = scope.ServiceProvider.GetRequiredService<FuaPayDbContext>();
                 await db.Database.ExecuteSqlInterpolatedAsync(
-                    $"DELETE FROM audit.events WHERE entity_type = 'payment' AND entity_id = {scenario.Wallet.ToString()}");
+                    $"DELETE FROM audit.events WHERE entity_type = 'payment' AND entity_id = {paymentId.ToString()}");
             }
             finally
             {
@@ -268,11 +276,11 @@ public sealed partial class AccountingWorkbookPersistenceTests
             var services = scope.ServiceProvider;
             var db = services.GetRequiredService<FuaPayDbContext>();
             var row = await db.CsobPaymentRecoveries.AsNoTracking()
-                .SingleAsync(item => item.PaymentId == scenario.Wallet);
+                .SingleAsync(item => item.PaymentId == paymentId);
             Assert.Equal((int)PaymentReconciliationState.Completed, row.State);
             Assert.Equal(conflict, row.PaidEvidenceConflictReason.HasValue);
             var items = await services.GetRequiredService<IPaymentReconciliationQueries>().ListOpenAsync(20);
-            Assert.Equal(conflict, items.Any(item => item.PaymentId == scenario.Wallet &&
+            Assert.Equal(conflict, items.Any(item => item.PaymentId == paymentId &&
                 item.State == PaymentReconciliationState.RequiresAttention));
             return System.Text.Json.JsonSerializer.Serialize(row);
         }

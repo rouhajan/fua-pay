@@ -41,10 +41,13 @@ internal sealed partial class AccountingReportBuilder(AccountingSnapshot data, G
                 (int)SettlementReturnState.RequiresAttention);
         var attention = data.Recoveries.Where(item => item.State == (int)PaymentReconciliationState.RequiresAttention)
             .Select(item => item.PaymentId).ToHashSet();
+        var returnedPaymentIdsInPeriod = acceptedReturns.Values.Where(item => data.Includes(item.At))
+            .Select(item => item.PaymentId).ToHashSet();
         var incomplete = data.Payments.Count(item => item.Provider == (int)PaymentProvider.Csob &&
             data.Includes(item.CreatedAt) && (item.Status != (int)PaymentStatus.Succeeded || !data.Includes(item.CompletedAt)));
         foreach (var row in data.Payments.Where(item => attention.Contains(item.Id) &&
-            (data.Includes(item.CreatedAt) || data.Includes(item.CompletedAt))).OrderBy(item => item.Id))
+            (data.Includes(item.CreatedAt) || data.Includes(item.CompletedAt) ||
+                returnedPaymentIdsInPeriod.Contains(item.Id))).OrderBy(item => item.Id))
         {
             Problem("RECONCILIATION", "Platba vyžaduje ruční kontrolu.", "PaymentRecovery", row.Id, row.AmountMinorUnits);
         }
