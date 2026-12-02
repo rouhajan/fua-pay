@@ -139,6 +139,44 @@ Pokud je provider attempt i `SettlementReturn` definitivně `Rejected`, replay
 uvolní dosud aktivní hold idempotentně; nejasný nebo možná odeslaný pokus tuto
 větev nikdy nepoužije.
 
+## #111 – uchování ověřené odpovědi refundu (stabilizační kandidát)
+
+Tato změna je součástí vývojového draftu #124; nejde o tvrzení o aktuálně
+nasazené produkci. Běžné přímé potvrzení `0/10`, stav processing `0/9`,
+Reverse, registrace vratky, kontrola limitů a atomický finanční účinek mají
+zachovat dosavadní význam.
+
+Po ověření přímé odpovědi `0/9` nebo `0/10` se na původním Refund attemptu
+uloží samostatně commitnutá, verzovaná aplikační atestace. Obsahuje přesnou
+vazbu na původní request, platbu, částku a režim, původního administrátora,
+ověřený výsledek, časy a identitu brány a ověřovacího klíče. Nejde o bankou
+podepsanou částku ani identifikátor refundace; neukládá se raw podpis ani
+raw odpověď. První atestaci nelze nahradit novou. Starší řádky zůstávají bez
+atestace; nedoplňují se z historického statusu či auditu.
+
+Evidence má samostatný databázový commit s omezeným časovým rozpočtem před
+stávajícím lokálním potvrzením. Když její zápis není potvrzen, přímá finanční
+větev nepokračuje. Když pozdější lokální potvrzení selže, již commitnutá
+atestace zůstane uchována. Ani ztracené ACK není důvod k novému PUT.
+
+**Postup při RequiresAttention:** v existující administraci zkontrolovat
+původní vratku a její pokusy, jejich stav a případný audit
+`settlement-return.csob-refund-evidence-recorded`. Stejná operace může využít
+stávající status-only ověření. U CardTopUp musí nevyřešený hold zůstat
+aktivní; u CardJob zůstává rezervována částka. Správce porovná záznamy
+s autoritativními podklady konkrétní refundace v bankovním rozhraní; nejasný
+výsledek se předá k objasnění. Samotné `0/10` z GET ani uložená aplikační
+atestace nezavádějí nové automatické dokončení, ruční účetní přepis, uvolnění
+holdu nebo opakování refundu. Žádné nové administrační mutující rozhraní,
+worker ani změna účetního exportu nejsou součástí této opravy. Citlivé
+podklady patří do chráněné provozní evidence, ne do veřejného GitHubu.
+
+Migrace přidává nullable evidence blok na stávající provider-attempt řádek
+s databázovou kontrolou celistvosti. Migrace je forward-only, aby návrat
+binární verze nemohl smazat již zaznamenanou finanční historii. Před nasazením
+ověřit kompatibilitu starší binárky s přidanými sloupci a obnovitelnost;
+produkční migrace ani nasazení nejsou v rámci vývojového draftu povoleny.
+
 ## Rozsah před aktivací produkčních karetních plateb
 
 Produktové rozhodnutí 2026-09-23 je podporovat od začátku běžné bezpečné vratky,
