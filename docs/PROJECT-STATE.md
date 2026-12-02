@@ -1,5 +1,16 @@
 # FUA Pay — projektový stav a plán
 
+> **Aktuální checkpoint – 2. 12. 2026: R3/C1 přijato pro společné CI, HOLD před stagingem.** Pravidla: [AGENTS.md](../AGENTS.md); evidence [#108](https://github.com/rouhajan/fua-pay/issues/108). Main ověřen na `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; živá produkce a původní lokální vývojový strom UNKNOWN. Vlastník povolil izolovaný vývoj, draft PR a CI, nikoli merge nebo nasazení.
+
+- Původní [#130](https://github.com/rouhajan/fua-pay/pull/130) zůstává zmrazený na `1ea4c5b8d43f2a4573b7af8ef44370296ad54699`. [CI](https://github.com/rouhajan/fua-pay/actions/runs/46470977101) 1294 web + 434 DB PASS na každé PG16.15/18.4, CodeQL bez nových PR alertů dle kontroly správce. [Syntetická obnova přesného uloženého artefaktu](https://github.com/rouhajan/fua-pay/actions/runs/46473453298) PASS; nejedná se o obnovu živých dat.
+- Nezávislá [revize R3](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7343763617) potvrdila C1: chybějící RECONCILIATION u doložené vratky historické platby. [RED](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7345967718) 3/4, [GREEN](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7347272764) 4/4 na izolované PG16.15. [Nezávislá revize delta](https://github.com/rouhajan/fua-pay/issues/108#issuecomment-7347696431) PASS pro CI; další potvrzený defekt v delta nezjištěn. Zůstává explicitní testovací mezera pro načtenou nerelevantní historickou platbu; nejde o prokázanou regresi.
+- Přesný C1 commit `db0daccae7fefcc18afa9c675dc0fd51c6a08ea7`: aplikace +4/-1, test +21/-13; nové Git blob SHA se shodují s vlastníkem dodaným patchem SHA-256 `f59da528fa1e3bd2c3b84c5e06c2959f2528f0790145eb8e0e9738204fa8db91`. Změny pouze v účetním read-modelu a jeho regresním testu, bez nové migrace. Nový společný draft na větvi `candidate/stabilization-final-c1` musí projít CI (očekáváno 1294 web + 436 DB na každé PG16.15/18.4), CodeQL a kontrolou skutečného uloženého balíčku. Výsledky nového CI zatím UNKNOWN.
+- **Další přesný krok:** ověřit finální head a merge strom, plné CI, alerty a artefakt, poté S0 read-only: provozní fingerprint, konfigurace AllowedHosts (C2), historická outbox identita (C3), role/ACL a oddělení stagingu, historické finanční kontroly a provozní dispozice #104/#105/#110/#111. Žádné automatické opakování nejasných refundů. F4 (skutečný účetní vzor, SafeQ, střediska, historie kreditu) vyhodnotit odděleně; žádná implementace nového účetního požadavku v tomto kandidátu. Staging, skutečná ověřená obnova zálohy, bankovní a fyzická Print přejímka a produkční GO mají vlastní podmínky. Neopakovat plošný zdrojový audit bez nového důkazu.
+
+---
+
+## Předchozí checkpoint #130 (historická evidence)
+
 > **Aktuální checkpoint – 30. 11. 2026: závěr izolované stabilizační revize, HOLD před stagingem.** Pravidla: [AGENTS.md](../AGENTS.md). Zdroj důkazů: [audit #108](https://github.com/rouhajan/fua-pay/issues/108). Vlastník povolil izolovaný vývoj, draft PR a CI, ne merge, přístup do produkce ani nasazení. Větev `candidate/stabilization-final-review` obsahuje přesný kumulativní zdroj #129 plus tuto stavovou dokumentaci; finální common CI a samostatné schválení vlastníkem teprve následují. Main `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; živá produkce a lokální worktree UNKNOWN.
 
 | Oblast | Doložený stav |
