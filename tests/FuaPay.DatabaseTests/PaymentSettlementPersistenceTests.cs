@@ -60,9 +60,9 @@ public sealed class PaymentSettlementPersistenceTests :
                 var confirmation = CreateConfirmation(payment);
 
                 Assert.True(
-                    await service.CompleteAsync(confirmation));
+                    await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
                 Assert.False(
-                    await service.CompleteAsync(confirmation));
+                    await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
             }
 
             using var verificationScope =
@@ -148,10 +148,10 @@ public sealed class PaymentSettlementPersistenceTests :
             var confirmation = CreateConfirmation(payment);
             var firstTask = firstScope.ServiceProvider
                 .GetRequiredService<IPaymentSettlementService>()
-                .CompleteAsync(confirmation);
+                .CompleteCoreAsync(confirmation, payment.Id, TestTime);
             var secondTask = secondScope.ServiceProvider
                 .GetRequiredService<IPaymentSettlementService>()
-                .CompleteAsync(confirmation);
+                .CompleteCoreAsync(confirmation, payment.Id, TestTime);
 
             var results = await Task.WhenAll(firstTask, secondTask);
 
@@ -211,7 +211,7 @@ public sealed class PaymentSettlementPersistenceTests :
 
                 await Assert.ThrowsAsync<
                     PaymentConfirmationMismatchException>(
-                    () => service.CompleteAsync(mismatched));
+                    () => service.CompleteCoreAsync(mismatched, payment.Id, TestTime));
             }
 
             using var verificationScope =
@@ -276,8 +276,8 @@ public sealed class PaymentSettlementPersistenceTests :
                     TestTime.AddMinutes(30));
 
                 await Assert.ThrowsAsync<TestPaymentSaveException>(
-                    () => service.CompleteAsync(
-                        CreateConfirmation(payment)));
+                    () => service.CompleteCoreAsync(
+                        CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             using var verificationScope =
@@ -347,8 +347,8 @@ public sealed class PaymentSettlementPersistenceTests :
                     TestTime.AddMinutes(30));
 
                 await Assert.ThrowsAsync<TestPaymentSaveException>(
-                    () => service.CompleteAsync(
-                        CreateConfirmation(payment)));
+                    () => service.CompleteCoreAsync(
+                        CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             using var verificationScope =
@@ -430,9 +430,9 @@ public sealed class PaymentSettlementPersistenceTests :
                 var confirmation = CreateConfirmation(payment);
 
                 Assert.True(
-                    await service.CompleteAsync(confirmation));
+                    await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
                 Assert.False(
-                    await service.CompleteAsync(confirmation));
+                    await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
             }
 
             using var verificationScope =
@@ -522,8 +522,8 @@ public sealed class PaymentSettlementPersistenceTests :
                     .GetRequiredService<IPaymentSettlementService>();
                 var confirmation = CreateConfirmation(payment);
 
-                Assert.True(await service.CompleteAsync(confirmation));
-                Assert.False(await service.CompleteAsync(confirmation));
+                Assert.True(await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
+                Assert.False(await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
             }
 
             using var verificationScope = _factory.Services.CreateScope();
@@ -599,10 +599,10 @@ public sealed class PaymentSettlementPersistenceTests :
             var results = await Task.WhenAll(
                 firstScope.ServiceProvider
                     .GetRequiredService<IPaymentSettlementService>()
-                    .CompleteAsync(confirmation),
+                    .CompleteCoreAsync(confirmation, payment.Id, TestTime),
                 secondScope.ServiceProvider
                     .GetRequiredService<IPaymentSettlementService>()
-                    .CompleteAsync(confirmation));
+                    .CompleteCoreAsync(confirmation, payment.Id, TestTime));
 
             Assert.Single(results, result => result);
             Assert.Single(results, result => !result);
@@ -659,8 +659,8 @@ public sealed class PaymentSettlementPersistenceTests :
                     .GetRequiredService<IPaymentSettlementService>();
                 var confirmation = CreateConfirmation(payment);
 
-                Assert.True(await service.CompleteAsync(confirmation));
-                Assert.False(await service.CompleteAsync(confirmation));
+                Assert.True(await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
+                Assert.False(await service.CompleteCoreAsync(confirmation, payment.Id, TestTime));
             }
 
             using var verificationScope = _factory.Services.CreateScope();
@@ -722,20 +722,23 @@ public sealed class PaymentSettlementPersistenceTests :
             {
                 Assert.True(await settlementScope.ServiceProvider
                     .GetRequiredService<IPaymentSettlementService>()
-                    .CompleteAsync(CreateConfirmation(payment)));
+                    .CompleteCoreAsync(CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             var movementsBefore = await CountCreditMovementsAsync(
                 customerUserId);
             var documentsBefore = await CountDocumentsAsync(payment.Id);
-            var gateway = new StatusOnlyCsobGateway(payId, paymentStatus: 7);
+            using var gateway = new StatusOnlyCsobGateway(payId, paymentStatus: 7);
 
             CsobPaymentReconciliationResult result;
             using (var reconciliationScope = _factory.Services.CreateScope())
             {
-                result = await CreateReconciliationService(
-                    reconciliationScope.ServiceProvider,
-                    gateway).ReconcileAsync(payment.Id, payId);
+                var services = reconciliationScope.ServiceProvider;
+                var clock = new FixedTimeProvider(TestTime.AddHours(2));
+                using var http = new HttpClient(gateway, disposeHandler: false) { BaseAddress = gateway.Keys.Configuration.ApiBaseUri };
+                var actualClaim = await CsobReconciliationTestSetup.SeedClaimAsync(services, payment.Id, payId, clock.GetUtcNow());
+                result = await CsobReconciliationTestSetup.CreateReconciliation(
+                    services, gateway.Keys.Client(http, clock), clock).ReconcileAsync(actualClaim);
             }
 
             Assert.Equal(PaymentStatus.Succeeded, result.PaymentStatus);
@@ -785,19 +788,22 @@ public sealed class PaymentSettlementPersistenceTests :
             {
                 Assert.True(await settlementScope.ServiceProvider
                     .GetRequiredService<IPaymentSettlementService>()
-                    .CompleteAsync(CreateConfirmation(payment)));
+                    .CompleteCoreAsync(CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             var settledBefore = await FindJobAsync(jobId);
             var documentsBefore = await CountDocumentsAsync(payment.Id);
-            var gateway = new StatusOnlyCsobGateway(payId, paymentStatus: 8);
+            using var gateway = new StatusOnlyCsobGateway(payId, paymentStatus: 8);
 
             CsobPaymentReconciliationResult result;
             using (var reconciliationScope = _factory.Services.CreateScope())
             {
-                result = await CreateReconciliationService(
-                    reconciliationScope.ServiceProvider,
-                    gateway).ReconcileAsync(payment.Id, payId);
+                var services = reconciliationScope.ServiceProvider;
+                var clock = new FixedTimeProvider(TestTime.AddHours(2));
+                using var http = new HttpClient(gateway, disposeHandler: false) { BaseAddress = gateway.Keys.Configuration.ApiBaseUri };
+                var actualClaim = await CsobReconciliationTestSetup.SeedClaimAsync(services, payment.Id, payId, clock.GetUtcNow());
+                result = await CsobReconciliationTestSetup.CreateReconciliation(
+                    services, gateway.Keys.Client(http, clock), clock).ReconcileAsync(actualClaim);
             }
 
             var settledAfter = await FindJobAsync(jobId);
@@ -850,10 +856,10 @@ public sealed class PaymentSettlementPersistenceTests :
             var results = await Task.WhenAll(
                 firstScope.ServiceProvider
                     .GetRequiredService<IPaymentSettlementService>()
-                    .CompleteAsync(confirmation),
+                    .CompleteCoreAsync(confirmation, payment.Id, TestTime),
                 secondScope.ServiceProvider
                     .GetRequiredService<IPaymentSettlementService>()
-                    .CompleteAsync(confirmation));
+                    .CompleteCoreAsync(confirmation, payment.Id, TestTime));
 
             Assert.Single(results, result => result);
             Assert.Single(results, result => !result);
@@ -896,7 +902,7 @@ public sealed class PaymentSettlementPersistenceTests :
                 await Assert.ThrowsAsync<InvalidDataException>(
                     () => scope.ServiceProvider
                         .GetRequiredService<IPaymentSettlementService>()
-                        .CompleteAsync(CreateConfirmation(payment)));
+                        .CompleteCoreAsync(CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             await AssertCsobTopUpWasRolledBackAsync(
@@ -935,7 +941,7 @@ public sealed class PaymentSettlementPersistenceTests :
                 await Assert.ThrowsAsync<InvalidDataException>(
                     () => scope.ServiceProvider
                         .GetRequiredService<IPaymentSettlementService>()
-                        .CompleteAsync(CreateConfirmation(payment)));
+                        .CompleteCoreAsync(CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             await AssertCsobTopUpWasRolledBackAsync(
@@ -982,7 +988,7 @@ public sealed class PaymentSettlementPersistenceTests :
                 await Assert.ThrowsAsync<InvalidDataException>(
                     () => scope.ServiceProvider
                         .GetRequiredService<IPaymentSettlementService>()
-                        .CompleteAsync(CreateConfirmation(payment)));
+                        .CompleteCoreAsync(CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             await AssertCsobTopUpWasRolledBackAsync(
@@ -1035,8 +1041,8 @@ public sealed class PaymentSettlementPersistenceTests :
                     issuedAt);
 
                 await Assert.ThrowsAsync<PaymentConcurrencyException>(
-                    () => service.CompleteAsync(
-                        CreateConfirmation(failedPayment)));
+                    () => service.CompleteCoreAsync(
+                        CreateConfirmation(failedPayment), failedPayment.Id, TestTime));
             }
 
             await AssertCsobTopUpWasRolledBackAsync(
@@ -1054,8 +1060,8 @@ public sealed class PaymentSettlementPersistenceTests :
                         .GetRequiredService<IPaymentRepository>(),
                     issuedAt);
 
-                Assert.True(await service.CompleteAsync(
-                    CreateConfirmation(successfulPayment)));
+                Assert.True(await service.CompleteCoreAsync(
+                    CreateConfirmation(successfulPayment), successfulPayment.Id, TestTime));
             }
 
             var document = Assert.IsType<FinancialDocument>(
@@ -1114,8 +1120,8 @@ public sealed class PaymentSettlementPersistenceTests :
                     issuedAt);
 
                 await Assert.ThrowsAsync<TestPaymentSaveException>(
-                    () => service.CompleteAsync(
-                        CreateConfirmation(payment)));
+                    () => service.CompleteCoreAsync(
+                        CreateConfirmation(payment), payment.Id, TestTime));
             }
 
             using var verificationScope = _factory.Services.CreateScope();
@@ -1246,7 +1252,7 @@ public sealed class PaymentSettlementPersistenceTests :
         var repository = services.GetRequiredService<IPaymentRepository>();
         await repository.AddPreparedAsync(payment, initiation);
         payment.MarkPending(
-            providerReference ?? $"CSOB-SETTLEMENT-{Guid.NewGuid():N}",
+            providerReference ?? Guid.NewGuid().ToString("N")[..15],
             TestTime.AddMinutes(3));
         await repository.SaveAsync(payment);
 
@@ -1260,21 +1266,6 @@ public sealed class PaymentSettlementPersistenceTests :
             payment,
             initializeInitiation: true,
             providerReference);
-
-    private static CsobPaymentReconciliationService
-        CreateReconciliationService(
-            IServiceProvider services,
-            ICsobGatewayClient gateway) =>
-        new(
-            gateway,
-            services.GetRequiredService<IPaymentRepository>(),
-            services.GetRequiredService<IPaymentInitiationRepository>(),
-            services.GetRequiredService<ICsobVerifiedReturnEvidenceReader>(),
-            services.GetRequiredService<ICsobExpiryCorrectionGuard>(),
-            services.GetRequiredService<IPaymentSettlementService>(),
-            services.GetRequiredService<IApplicationTransaction>(),
-            services.GetRequiredService<TimeProvider>(),
-            services.GetRequiredService<IAuditTrail>());
 
     private async Task AddServiceUnitAsync(
         Guid serviceUnitId,
@@ -1392,7 +1383,7 @@ public sealed class PaymentSettlementPersistenceTests :
     {
         var payment = CreateCsobTopUp(customerUserId);
         payment.MarkPending(
-            $"CSOB-MISSING-INITIATION-{Guid.NewGuid():N}",
+            Guid.NewGuid().ToString("N")[..15],
             TestTime.AddMinutes(3));
         return payment;
     }
@@ -1693,71 +1684,37 @@ public sealed class PaymentSettlementPersistenceTests :
         }
     }
 
-    private sealed class StatusOnlyCsobGateway : ICsobGatewayClient
+    private sealed class StatusOnlyCsobGateway(string payId, int paymentStatus) : HttpMessageHandler
     {
-        private readonly string _payId;
-        private readonly int _paymentStatus;
-
-        public StatusOnlyCsobGateway(string payId, int paymentStatus)
-        {
-            _payId = payId;
-            _paymentStatus = paymentStatus;
-        }
+        public TestCsobKeys Keys { get; } = new();
 
         public int StatusCalls { get; private set; }
 
         public int MutationCalls { get; private set; }
 
-        public Task<CsobPaymentStatusResult> GetStatusAsync(
-            string payId,
-            CancellationToken cancellationToken = default)
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            var parts = request.RequestUri!.AbsolutePath.Split('/');
+            if (request.Method != HttpMethod.Get || parts[4] != "status")
+            {
+                MutationCalls++;
+                throw new InvalidOperationException("Status reconciliation must not mutate a payment.");
+            }
+
             StatusCalls++;
-            Assert.Equal(_payId, payId);
-            return Task.FromResult(new CsobPaymentStatusResult(
-                payId,
-                ResultCode: 0,
-                ResultMessage: "OK",
-                _paymentStatus,
-                AuthCode: "TEST",
-                StatusDetail: null));
+            Assert.Equal(payId, Uri.UnescapeDataString(parts[6]));
+            return Task.FromResult(Keys.Status(payId, parts[7], 0, paymentStatus));
         }
 
-        public Task<CsobPaymentInitResult> InitializeAsync(
-            CsobPaymentInit payment,
-            CancellationToken cancellationToken = default)
+        protected override void Dispose(bool disposing)
         {
-            MutationCalls++;
-            throw new InvalidOperationException(
-                "Status reconciliation must not initialize a payment.");
+            if (disposing)
+            {
+                Keys.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
-
-        public Task<CsobPaymentReverseResult> ReverseAsync(
-            string payId,
-            CancellationToken cancellationToken = default)
-        {
-            MutationCalls++;
-            throw new InvalidOperationException(
-                "Status reconciliation must not reverse a payment.");
-        }
-
-        public Task<CsobPaymentRefundResult> RefundAsync(
-            string payId,
-            long? amountMinorUnits = null,
-            CancellationToken cancellationToken = default)
-        {
-            MutationCalls++;
-            throw new InvalidOperationException(
-                "Status reconciliation must not refund a payment.");
-        }
-
-        public Task<CsobEchoResult> EchoAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobEchoResult> EchoPostAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
     }
 
     private sealed class ThrowingSavePaymentRepository :

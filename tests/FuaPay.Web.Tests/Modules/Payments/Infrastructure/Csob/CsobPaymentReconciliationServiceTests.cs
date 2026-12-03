@@ -28,8 +28,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             settlement);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(payment.Id, result.PaymentId);
         Assert.Equal(PaymentStatus.Succeeded, result.PaymentStatus);
@@ -61,8 +60,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             settlement);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Succeeded, result.PaymentStatus);
         Assert.Equal(gatewayPaymentStatus, result.GatewayPaymentStatus);
@@ -87,8 +85,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             settlement);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Pending, result.PaymentStatus);
         Assert.False(result.StateChanged);
@@ -109,8 +106,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             audit);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Cancelled, payment.Status);
         Assert.Equal(PaymentStatus.Cancelled, result.PaymentStatus);
@@ -132,8 +128,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             audit);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(PaymentStatus.Failed, result.PaymentStatus);
@@ -164,8 +159,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             expiryCorrectionGuard: correctionGuard);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Expired, result.PaymentStatus);
         Assert.True(result.StateChanged);
@@ -189,8 +183,7 @@ public sealed class CsobPaymentReconciliationServiceTests
 
         await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                payment.ProviderReference!));
+                new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(0, repository.SaveCalls);
@@ -221,8 +214,7 @@ public sealed class CsobPaymentReconciliationServiceTests
 
         await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                payment.ProviderReference!));
+                new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(terminalStatus, payment.Status);
         Assert.Equal(0, repository.SaveCalls);
@@ -246,8 +238,7 @@ public sealed class CsobPaymentReconciliationServiceTests
 
         await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                payment.ProviderReference!));
+                new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(0, repository.SaveCalls);
@@ -268,8 +259,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             returnEvidence: VerifiedExpiryEvidence());
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Expired, payment.Status);
         Assert.Equal(PaymentStatus.Expired, result.PaymentStatus);
@@ -294,8 +284,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             audit);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Expired, payment.Status);
         Assert.Equal(PaymentStatus.Expired, result.PaymentStatus);
@@ -320,8 +309,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             settlement);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Expired, result.PaymentStatus);
         Assert.Equal(130, result.GatewayResultCode);
@@ -344,8 +332,7 @@ public sealed class CsobPaymentReconciliationServiceTests
         var exception = await Assert.ThrowsAsync<
             CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                payment.ProviderReference!));
+                new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(140, exception.ResultCode);
         Assert.Equal(PaymentStatus.Pending, payment.Status);
@@ -373,8 +360,7 @@ public sealed class CsobPaymentReconciliationServiceTests
         var exception = await Assert.ThrowsAsync<
             CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                payment.ProviderReference!));
+                new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(resultCode, exception.ResultCode);
         Assert.Equal(gatewayPaymentStatus, exception.GatewayPaymentStatus);
@@ -402,8 +388,7 @@ public sealed class CsobPaymentReconciliationServiceTests
         var exception =
             await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
                 () => service.ReconcileAsync(
-                    payment.Id,
-                    payment.ProviderReference!));
+                    new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(
             gatewayPaymentStatus,
@@ -419,6 +404,7 @@ public sealed class CsobPaymentReconciliationServiceTests
         var gateway = new StubCsobGatewayClient(GatewayStatus(8));
         var service = new CsobPaymentReconciliationService(
             gateway,
+            new TestEvidenceGuard(), new TestEvidenceGuard(), new TestEvidenceGuard(),
             new StubPaymentRepository(payment: null),
             new StubPaymentInitiationRepository(initiation: null),
             new StubReturnEvidenceReader(evidence: null),
@@ -430,8 +416,7 @@ public sealed class CsobPaymentReconciliationServiceTests
 
         await Assert.ThrowsAsync<PaymentProviderReferenceNotFoundException>(
             () => service.ReconcileAsync(
-                Guid.NewGuid(),
-                "unknown-pay-id"));
+                new CsobPaymentRecoveryClaim(Guid.NewGuid(), "unknown-pay-id", 0, Guid.NewGuid())));
 
         Assert.Equal(0, gateway.StatusCalls);
     }
@@ -444,6 +429,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             GatewayStatus(6, resultCode: 130));
         var service = new CsobPaymentReconciliationService(
             gateway,
+            new TestEvidenceGuard(), new TestEvidenceGuard(), new TestEvidenceGuard(),
             new StubPaymentRepository(payment),
             new StubPaymentInitiationRepository(initiation: null),
             new StubReturnEvidenceReader(evidence: null),
@@ -455,8 +441,7 @@ public sealed class CsobPaymentReconciliationServiceTests
 
         await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                "other-pay-id"));
+                new CsobPaymentRecoveryClaim(payment.Id, "other-pay-id", 0, Guid.NewGuid())));
 
         Assert.Equal(0, gateway.StatusCalls);
         Assert.Equal(PaymentStatus.Pending, payment.Status);
@@ -474,8 +459,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             new RecordingSettlementService(changed: true));
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            payment.ProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, payment.ProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Cancelled, result.PaymentStatus);
         Assert.False(result.StateChanged);
@@ -499,8 +483,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             initiationRepository);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            initiation.ObservedProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, initiation.ObservedProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Pending, result.PaymentStatus);
         Assert.True(result.StateChanged);
@@ -533,8 +516,7 @@ public sealed class CsobPaymentReconciliationServiceTests
             initiationRepository);
 
         var result = await service.ReconcileAsync(
-            payment.Id,
-            initiation.ObservedProviderReference!);
+            new CsobPaymentRecoveryClaim(payment.Id, initiation.ObservedProviderReference!, 0, Guid.NewGuid()));
 
         Assert.Equal(PaymentStatus.Expired, payment.Status);
         Assert.Equal("pay1234567890", payment.ProviderReference);
@@ -576,8 +558,7 @@ public sealed class CsobPaymentReconciliationServiceTests
 
         await Assert.ThrowsAsync<CsobPaymentRequiresAttentionException>(
             () => service.ReconcileAsync(
-                payment.Id,
-                initiation.ObservedProviderReference!));
+                new CsobPaymentRecoveryClaim(payment.Id, initiation.ObservedProviderReference!, 0, Guid.NewGuid())));
 
         Assert.Equal(PaymentStatus.Created, payment.Status);
         Assert.Equal(PaymentInitiationState.Uncertain, initiation.State);
@@ -588,7 +569,7 @@ public sealed class CsobPaymentReconciliationServiceTests
     private static CsobPaymentReconciliationService CreateService(
         Payment payment,
         CsobPaymentStatusResult status,
-        IPaymentSettlementService settlementService)
+        ICsobClaimedPaymentSettlement settlementService)
     {
         return CreateService(
             new StubPaymentRepository(payment),
@@ -599,7 +580,7 @@ public sealed class CsobPaymentReconciliationServiceTests
     private static CsobPaymentReconciliationService CreateService(
         StubPaymentRepository repository,
         CsobPaymentStatusResult status,
-        IPaymentSettlementService settlementService,
+        ICsobClaimedPaymentSettlement settlementService,
         IAuditTrail? auditTrail = null,
         IPaymentInitiationRepository? initiationRepository = null,
         CsobVerifiedReturnEvidence? returnEvidence = null,
@@ -607,6 +588,7 @@ public sealed class CsobPaymentReconciliationServiceTests
     {
         return new CsobPaymentReconciliationService(
             new StubCsobGatewayClient(status),
+            new TestEvidenceGuard(), new TestEvidenceGuard(), new TestEvidenceGuard(),
             repository,
             initiationRepository ??
                 new StubPaymentInitiationRepository(initiation: null),
@@ -679,52 +661,42 @@ public sealed class CsobPaymentReconciliationServiceTests
         return initiation;
     }
 
-    private sealed class StubCsobGatewayClient : ICsobGatewayClient
+    private sealed class StubCsobGatewayClient(CsobPaymentStatusResult status) : ICsobVerifiedStatusClient
     {
-        private readonly CsobPaymentStatusResult _status;
-
-        public StubCsobGatewayClient(CsobPaymentStatusResult status)
-        {
-            _status = status;
-        }
-
         public int StatusCalls { get; private set; }
 
-        public Task<CsobEchoResult> EchoAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobEchoResult> EchoPostAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobPaymentInitResult> InitializeAsync(
-            CsobPaymentInit payment,
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobPaymentStatusResult> GetStatusAsync(
-            string payId,
-            CancellationToken cancellationToken = default)
+        public Task<CsobVerifiedStatusObservation> GetVerifiedStatusAsync(string payId, CancellationToken cancellationToken)
         {
             StatusCalls++;
-            return Task.FromResult(
-                _status with
-                {
-                    PayId = payId
-                });
+            return Task.FromResult(new CsobVerifiedStatusObservation(
+                payId, status.ResultCode, status.PaymentStatus, "20260804120000",
+                ReconciledAt, ReconciledAt, ReconciledAt, new string('a', 64), new string('b', 64)));
         }
+    }
 
-        public Task<CsobPaymentReverseResult> ReverseAsync(
-            string payId,
-            CancellationToken cancellationToken = default) =>
+    private sealed class TestEvidenceGuard : ICsobPaidEvidenceStore, ICsobPaymentMutationFence, ICsobPaymentCommitReader
+    {
+        public Task<CsobPaidEvidenceState> RecordAsync(Guid paymentId, CsobVerifiedPaidStatus observation, CancellationToken cancellationToken) =>
+            Task.FromResult(new CsobPaidEvidenceState(new CsobPaidEvidence(
+                paymentId, 1, Guid.NewGuid(), PaymentPurposeType.CreditTopUp, new Money(25_000), observation), null));
+
+        public Task<CsobPaidEvidenceState?> FindAsync(Guid paymentId, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
-        public Task<CsobPaymentRefundResult> RefundAsync(
-            string payId,
-            long? amountMinorUnits = null,
-            CancellationToken cancellationToken = default) =>
+        public Task<CsobPaidEvidenceState> RecordConflictAsync(Guid paymentId, string providerReference,
+            CsobPaidEvidenceConflict conflict, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<CsobPaidEvidenceState?> ReadEvidenceAsync(CsobPaymentRecoveryClaim claim, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
+
+        public Task<CsobSettlementCommitState> ReadSettlementAsync(CsobPaymentRecoveryClaim claim, CancellationToken cancellationToken) =>
+            Task.FromResult(CsobSettlementCommitState.Committed);
+
+        public Task<bool> LockCreatedBindingAsync(Guid paymentId, CancellationToken cancellationToken) => Task.FromResult(true);
+
+        public Task<CsobLockedClaim?> LockAsync(CsobPaymentRecoveryClaim claim, CsobVerifiedStatusObservation observation,
+            TimeProvider clock, CancellationToken cancellationToken) =>
+            Task.FromResult<CsobLockedClaim?>(new CsobLockedClaim(ReconciledAt.AddMinutes(1), observation.VerifiedAt, clock));
     }
 
     private sealed class StubPaymentRepository : IPaymentRepository
@@ -859,7 +831,7 @@ public sealed class CsobPaymentReconciliationServiceTests
     }
 
     private sealed class RecordingSettlementService :
-        IPaymentSettlementService
+        ICsobClaimedPaymentSettlement
     {
         private readonly bool _changed;
 
@@ -874,18 +846,27 @@ public sealed class CsobPaymentReconciliationServiceTests
             private set;
         }
 
-        public Task<bool> CompleteAsync(
+        public Task<bool?> CompleteAsync(
             VerifiedPaymentConfirmation confirmation,
-            CancellationToken cancellationToken = default)
+            CsobPaymentRecoveryClaim claim,
+            CsobVerifiedStatusObservation observation,
+            ICsobPaymentMutationFence fence,
+            TimeProvider clock,
+            CancellationToken cancellationToken)
         {
             Confirmation = confirmation;
-            return Task.FromResult(_changed);
+            return Task.FromResult<bool?>(_changed);
         }
     }
 
     private sealed class ImmediateTransaction : IApplicationTransaction
     {
         public Task<T> ExecuteAsync<T>(
+            Func<CancellationToken, Task<T>> operation,
+            CancellationToken cancellationToken = default) =>
+            operation(cancellationToken);
+
+        public Task<T> ExecuteTopLevelAsync<T>(
             Func<CancellationToken, Task<T>> operation,
             CancellationToken cancellationToken = default) =>
             operation(cancellationToken);
