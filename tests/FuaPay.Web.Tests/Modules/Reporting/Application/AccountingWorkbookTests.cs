@@ -18,7 +18,7 @@ using Xunit.Abstractions;
 
 namespace FuaPay.Web.Tests.Modules.Reporting.Application;
 
-public sealed class AccountingWorkbookTests(ITestOutputHelper output)
+public sealed partial class AccountingWorkbookTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData("2026-03-29", 23)]
@@ -92,7 +92,7 @@ public sealed class AccountingWorkbookTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void MissingDocumentIsExplicitAndCashTotalExcludesItsUnverifiedAmount()
+    public void MissingDocumentIsExplicitAndCardTotalExcludesItsUnverifiedAmount()
     {
         var source = Example();
         var report = new AccountingReportBuilder(source with
@@ -108,7 +108,7 @@ public sealed class AccountingWorkbookTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void WorkbookHasSevenStyledSheetsCorrectFormulaCachesAndTextCells()
+    public void WorkbookKeepsSevenStyledReportSheetsPlusStatementWithCorrectFormulaCachesAndTextCells()
     {
         var report = new AccountingReportBuilder(Example(), Id(61)).Build();
         using var stream = new BoundedWorkbookStream();
@@ -123,7 +123,7 @@ public sealed class AccountingWorkbookTests(ITestOutputHelper output)
 
         var workbook = document.WorkbookPart!;
         var sheets = workbook.Workbook!.Sheets!.Elements<Sheet>().ToArray();
-        Assert.Equal(["Platby ČSOB", "Přehled", "Pohyby kreditu", "Zůstatky", "Zakázky", "Kontroly", "Střediska"],
+        Assert.Equal(["Platby ČSOB", "Přehled", "Pohyby kreditu", "Zůstatky", "Zakázky", "Kontroly", "Střediska", "Hlášení tržeb"],
             sheets.Select(sheet => sheet.Name!.Value));
         Assert.Equal(0U, workbook.Workbook!.BookViews!.Elements<WorkbookView>().Single().ActiveTab!.Value);
         Assert.Equal("Datum a čas", Cell(1, "A5").InlineString!.InnerText);
@@ -310,6 +310,7 @@ public sealed class AccountingWorkbookTests(ITestOutputHelper output)
 
         Assert.Empty(report.Card);
         Assert.Equal(1, report.CrossBoundaryEffects);
+        Assert.Contains(report.Allocation.Problems, item => item.Code == "ALLOCATION_PERIOD");
         Assert.Equal(10_000, Assert.Single(report.Centres, item => item.Card != 0).Card);
         Assert.Equal(6_000, Assert.Single(report.Centres, item => item.Credit != 0).Credit);
     }
@@ -333,7 +334,7 @@ public sealed class AccountingWorkbookTests(ITestOutputHelper output)
         new AccountingWorkbookWriter(report, CancellationToken.None).Write(stream);
         stream.Position = 0;
         using var workbook = SpreadsheetDocument.Open(stream, false);
-        Assert.Equal(7, workbook.WorkbookPart!.Workbook!.Sheets!.ChildElements.Count);
+        Assert.Equal(8, workbook.WorkbookPart!.Workbook!.Sheets!.ChildElements.Count);
         Assert.Empty(new OpenXmlValidator().Validate(workbook));
     }
 

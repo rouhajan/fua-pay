@@ -99,6 +99,27 @@ internal sealed partial class AccountingWorkbookWriter
         Section(26, "ZAKÁZKY");
         Metric(27, "Počet zakázek v exportu", report.Jobs.Length, valueStyle: 45);
         Metric(28, "Uhrazené zakázky v exportu", report.Jobs.Count(item => item.Paid), valueStyle: 45);
+        Section(30, "ROZÚČTOVÁNÍ SLUŽEB A ZDROJŮ KREDITU");
+        var allocation = report.Allocation;
+        var funding = allocation.Accounts.Values;
+        var events = allocation.Events.Values;
+        Metric(31, "Hrubá hodnota doložených služeb", Money(events.Sum(item => item.Gross)));
+        Metric(32, "Vratky doložených služeb", Money(events.Sum(item => item.Returned)));
+        Metric(33, "Spotřeba historického kreditu", allocation.FundingComplete ? Money(funding.Sum(item => item.Consumed.Historical)) : "Neúplné");
+        Metric(34, "Obnova historického kreditu při vratce", allocation.FundingComplete ? Money(funding.Sum(item => item.Restored.Historical)) : "Neúplné");
+        Metric(35, "Nový nárok středisek za období", allocation.Complete && !report.CardAmountsIncomplete
+            ? Money(events.Sum(item => item.Entitlement!.Value)) : "Neúplné");
+        Metric(36, "Ostatní kredit na začátku", allocation.FundingComplete ? Money(funding.Sum(item => item.Opening.Other)) : "Neúplné");
+        Metric(37, "Ostatní kredit na konci", allocation.FundingComplete ? Money(funding.Sum(item => item.Closing.Other)) : "Neúplné");
+        Metric(38, "Změna ostatního kreditu za období", allocation.FundingComplete ? Money(allocation.NetOtherChange) : "Neúplné");
+        Metric(39, "Historický kredit na začátku", allocation.FundingComplete ? Money(funding.Sum(item => item.Opening.Historical)) : "Neúplné");
+        Metric(40, "Historický kredit na konci", allocation.FundingComplete ? Money(funding.Sum(item => item.Closing.Historical)) : "Neúplné");
+        Metric(41, "Dříve přidělené částky", "Neověřeno");
+        var classroom = events.Where(item => item.Classroom).ToArray();
+        Metric(42, "Učebna – hrubá hodnota tisku", Money(classroom.Sum(item => item.Gross)));
+        Metric(43, "Učebna – čerpáno historicky", SplitTotal(classroom, item => item.Historical) is { } historic ? historic : "Neúplné");
+        Metric(44, "Učebna – čerpáno z ostatního kreditu", SplitTotal(classroom, item => item.Entitlement) is { } otherCredit
+            ? otherCredit : "Neúplné");
         return;
 
         void Section(int index, string label)
@@ -119,13 +140,20 @@ internal sealed partial class AccountingWorkbookWriter
     private void Credit(OpenXmlWriter writer)
     {
         Header(writer, ["Datum a čas", "Uživatel", "E-mail", "Druh pohybu", "Změna (Kč)", "Zůstatek (Kč)",
-            "Popis operace", "ID operace"], 4);
+            "Popis operace", "ID operace", "ID účtu", "Posloupnost", "Historický před", "Ostatní před",
+            "Historický po", "Ostatní po", "Historická změna", "Ostatní změna", "ID původní operace"], 4);
         for (var i = 0; i < report.Movements.Length; i++)
         {
             var item = report.Movements[i];
+            var split = report.Allocation.Movements.GetValueOrDefault(item.Id);
             Row(writer, i + 6, 21, [item.At, item.Party.Name, item.Party.Email, MovementLabel(item.Kind),
-                Money(item.SignedAmount), Money(item.Balance), item.Description, item.Id.ToString("D")],
-                i % 2 == 0 ? [31, 5, 5, 5, 33, 33, 5, 5] : [35, 8, 8, 8, 37, 37, 8, 8]);
+                Money(item.SignedAmount), Money(item.Balance), item.Description, item.Id.ToString("D"),
+                item.AccountId.ToString("D"), item.Sequence, Amount(split?.Before.Historical), Amount(split?.Before.Other),
+                Amount(split?.After.Historical), Amount(split?.After.Other),
+                Amount(split is null ? null : checked(split.After.Historical - split.Before.Historical)),
+                Amount(split is null ? null : checked(split.After.Other - split.Before.Other)), split?.OriginalOperationId?.ToString("D")],
+                i % 2 == 0 ? [31, 5, 5, 5, 33, 33, 5, 5, 5, 45, 33, 33, 33, 33, 33, 33, 5]
+                    : [35, 8, 8, 8, 37, 37, 8, 8, 8, 45, 37, 37, 37, 37, 37, 37, 8]);
         }
 
         var last = LastData(report.Movements.Length);
@@ -135,12 +163,20 @@ internal sealed partial class AccountingWorkbookWriter
 
     private void Balances(OpenXmlWriter writer)
     {
-        Header(writer, ["Uživatel", "E-mail", "Poslední pohyb", "Zůstatek (Kč)", "Poslední operace"], 4);
+        Header(writer, ["Uživatel", "E-mail", "Poslední pohyb", "Zůstatek (Kč)", "Poslední operace", "ID účtu",
+            "Počátek celkem", "Historický počátek", "SafeQ přijatý", "Historický čerpaný", "Historický vrácený", "Historický konec",
+            "Ostatní počátek", "Ostatní přijatý", "Ostatní čerpaný", "Ostatní vrácený službou", "Vrácené dobití", "Ostatní konec"], 4);
         for (var i = 0; i < report.Balances.Length; i++)
         {
             var item = report.Balances[i];
-            Row(writer, i + 6, 21, [item.Party.Name, item.Party.Email, item.LastAt, Money(item.Closing), item.LastDescription],
-                i % 2 == 0 ? [5, 5, 31, 33, 5] : [8, 8, 35, 37, 8]);
+            var split = report.Allocation.Accounts.GetValueOrDefault(item.AccountId);
+            Row(writer, i + 6, 21, [item.Party.Name, item.Party.Email, item.LastAt, Money(item.Closing), item.LastDescription,
+                item.AccountId.ToString("D"), Money(item.Opening), Amount(split?.Opening.Historical),
+                Amount(split?.Incoming.Historical), Amount(split?.Consumed.Historical), Amount(split?.Restored.Historical),
+                Amount(split?.Closing.Historical), Amount(split?.Opening.Other), Amount(split?.Incoming.Other), Amount(split?.Consumed.Other),
+                Amount(split?.Restored.Other), Amount(split?.CardReturned.Other), Amount(split?.Closing.Other)],
+                i % 2 == 0 ? [5, 5, 31, 33, 5, 5, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33]
+                    : [8, 8, 35, 37, 8, 8, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37]);
         }
 
         var last = LastData(report.Balances.Length);
@@ -221,7 +257,11 @@ internal sealed partial class AccountingWorkbookWriter
             "Částka mimo doložený součet kvůli chybějící nebo konfliktní evidenci.", "Payment");
         Control(line++, "Rozdíl vratek po kontrole vazeb", Money(checked(report.RawTotals.ReturnAmounts - report.Returned)),
             "Částka mimo doložený součet kvůli chybějící nebo konfliktní evidenci.", "SettlementReturn");
-        foreach (var issue in report.Problems)
+        Control(line++, "Rozúčtování financování", report.Allocation.Complete && !report.CardAmountsIncomplete ? "Úplné" : "Neúplné",
+            "SafeQ kryje služby jako první. Ruční příkazy a korekce vyžadují schválenou účetní klasifikaci.", "F4");
+        Control(line++, "Hlášení tržeb", _statementReady ? "Připraveno k tisku" : "Neúplné",
+            "Výkaz uvádí nárok za období. Schválení a dřívější alokace vyžadují externí potvrzení.", "F4");
+        foreach (var issue in report.Problems.Concat(report.Allocation.Problems).Concat(_statementProblems))
         {
             var reference = issue.Id.HasValue ? $" ({issue.Id:D})" : string.Empty;
             Control(line++, issue.Code, issue.Amount.HasValue ? Money(issue.Amount.Value) : "Zkontrolovat",
@@ -254,21 +294,30 @@ internal sealed partial class AccountingWorkbookWriter
         {
             notices.Add("Zakázky bez přiřazení. Doložená částka zůstává v součtu.");
         }
+        var allocation = report.Allocation;
+        var allocationComplete = allocation.Complete && !report.CardAmountsIncomplete;
+        if (!allocationComplete)
+        {
+            notices.Add("Nové nároky středisek nejsou úplné.");
+        }
         if (notices.Count > 0)
         {
             Row(writer, 4, 23, [string.Join(" ", notices) + " Viz Kontroly."], [10]);
-            _centreMerges.Add(new MergeCell { Reference = "A4:I4" });
+            _centreMerges.Add(new MergeCell { Reference = "A4:Q4" });
         }
 
         Header(writer, ["Středisko", "Kód pracoviště", "Zakázky kartou", "Zakázky kreditem", "Tisk kreditem",
-            "Vratky služby", "Čisté čerpání", "Počet / operace", "Zdroj"], 2);
+            "Vratky služby", "Čisté čerpání", "Počet / operace", "Zdroj", "Hrubá hodnota", "Kryto historicky",
+            "Obnova historického", "Nový nárok", "Učebna hrubá", "Dříve přiděleno", "ID účetního střediska", "ID původní operace"], 2);
         var index = 6;
-        var groups = report.Centres.ToLookup(item => item.Key);
+        string CentreKey(AccountingCentreEvent item) =>
+            allocation.Events.GetValueOrDefault(item.Id)?.UnitId is { } unit ? $"job:{unit}" : item.Key;
+        var groups = report.Centres.ToLookup(CentreKey);
         var buckets = report.Units.Select(unit => (Key: $"job:{unit.Id}", Code: (string?)unit.Code, Name: unit.DisplayName))
             .Concat(groups.Select(group =>
             {
                 var item = group.First();
-                return (item.Key, Code: item.UnitCode, item.Name);
+                return (Key: group.Key, Code: item.UnitCode, item.Name);
             }))
             .DistinctBy(item => item.Key)
             .OrderBy(item => item.Code ?? "~", StringComparer.Ordinal).ThenBy(item => item.Key, StringComparer.Ordinal);
@@ -279,28 +328,62 @@ internal sealed partial class AccountingWorkbookWriter
             var credit = group.Sum(row => row.Credit);
             var print = group.Sum(row => row.Print);
             var returned = group.Sum(row => row.Returned);
+            var events = group.Select(row => allocation.Events.GetValueOrDefault(row.Id)).OfType<AccountingAllocationEvent>().ToArray();
             Row(writer, index++, 21, [item.Name, item.Code, Money(card), Money(credit), Money(print),
-                Money(returned), Money(checked(card + credit + print - returned)), group.Count()],
-                [5, 5, 33, 33, 33, 33, 34, 45]);
+                Money(returned), Money(checked(card + credit + print - returned)), group.Count(), null,
+                Money(checked(card + credit + print)), SplitTotal(events, row => row.Historical),
+                SplitTotal(events, row => row.HistoricalRestored),
+                allocationComplete ? SplitTotal(events, row => row.Entitlement) : null,
+                Money(events.Where(row => row.Classroom).Sum(row => row.Gross)), null, events.FirstOrDefault()?.UnitId?.ToString("D")],
+                [5, 5, 33, 33, 33, 33, 34, 45, 5, 33, 33, 33, 34, 33, 33, 5]);
         }
 
         Row(writer, index++, 27, [incomplete ? "DOLOŽENÁ ČÁST" : "CELKEM", null, Money(report.Centres.Sum(item => item.Card)),
             Money(report.Centres.Sum(item => item.Credit)), Money(report.Centres.Sum(item => item.Print)),
             Money(report.Centres.Sum(item => item.Returned)),
             Money(report.Centres.Sum(item => checked(item.Card + item.Credit + item.Print - item.Returned))),
-            report.Centres.Length], [22, 22, 39, 39, 39, 39, 39, 45]);
+            report.Centres.Length, null, Money(allocation.Events.Values.Sum(row => row.Gross)),
+            SplitTotal(allocation.Events.Values, row => row.Historical),
+            SplitTotal(allocation.Events.Values, row => row.HistoricalRestored),
+            allocationComplete ? SplitTotal(allocation.Events.Values, row => row.Entitlement) : null,
+            Money(allocation.Events.Values.Where(row => row.Classroom).Sum(row => row.Gross))],
+            [22, 22, 39, 39, 39, 39, 39, 45, 22, 39, 39, 39, 39, 39]);
         index++;
         Row(writer, index++, 28,
             ["Detail událostí", "Datum a čas", "Zakázky kartou", "Zakázky kreditem", "Tisk kreditem", "Vratka",
-                "Čistě", "ID události / typ", "ID zakázky / zdroje tisku"],
-            [16, 16, 17, 17, 17, 17, 17, 16, 16]);
+                "Čistě", "ID události / typ", "ID zakázky / zdroje tisku", "Hrubá hodnota", "Kryto historicky",
+                "Obnova historického", "Doložená část nároku", "Učebna hrubá", "Dříve přiděleno", "ID účetního střediska", "ID původní operace"],
+            [16, 16, 17, 17, 17, 17, 17, 16, 16, 17, 17, 17, 17, 17, 17, 16, 16]);
+        var movementRows = report.Movements.Select((row, i) => (row.Id, Index: i + 6)).ToDictionary(row => row.Id, row => row.Index);
+        var cardRows = report.Card.Select((row, i) => (row.Id, Index: i + 6)).ToDictionary(row => row.Id, row => row.Index);
         foreach (var item in report.Centres)
         {
+            var entry = allocation.Events.GetValueOrDefault(item.Id);
+            if (movementRows.TryGetValue(item.Id, out var movementRow))
+            {
+                _centreLinks.Add(new Hyperlink { Reference = $"H{index}", Location = $"'Pohyby kreditu'!H{movementRow}" });
+            }
+            else if (cardRows.TryGetValue(item.Id, out var cardRow) ||
+                (entry?.OriginalOperationId is { } original && cardRows.TryGetValue(original, out cardRow)))
+            {
+                _centreLinks.Add(new Hyperlink { Reference = $"H{index}", Location = $"'Platby ČSOB'!C{cardRow}" });
+            }
             Row(writer, index++, 21, [item.Name, item.At, Money(item.Card), Money(item.Credit), Money(item.Print),
                 Money(item.Returned), Money(checked(item.Card + item.Credit + item.Print - item.Returned)),
-                $"{item.Id:D} / {item.Kind}", item.SourceId.ToString("D")],
-                [5, 31, 33, 33, 33, 33, 34, 5, 5]);
+                $"{item.Id:D} / {item.Kind}", item.SourceId.ToString("D"), Amount(entry?.Gross), Amount(entry?.Historical),
+                Amount(entry?.HistoricalRestored), Amount(entry?.UnitId is null ? null : entry.Entitlement),
+                entry?.Classroom == true ? Amount(entry.Gross) : null, null, entry?.UnitId?.ToString("D"),
+                entry?.OriginalOperationId?.ToString("D")],
+                [5, 31, 33, 33, 33, 33, 34, 5, 5, 33, 33, 33, 34, 33, 33, 5, 5]);
         }
+    }
+
+    private static decimal? Amount(long? amount) => amount.HasValue ? Money(amount.Value) : null;
+
+    private static decimal? SplitTotal(IEnumerable<AccountingAllocationEvent> source, Func<AccountingAllocationEvent, long?> selector)
+    {
+        var amounts = source.Select(selector).ToArray();
+        return amounts.All(amount => amount.HasValue) ? Money(amounts.Sum(amount => amount!.Value)) : null;
     }
 
     private void Header(OpenXmlWriter writer, string[] labels, int textColumns) =>

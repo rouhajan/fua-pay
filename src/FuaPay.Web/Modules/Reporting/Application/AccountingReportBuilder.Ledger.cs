@@ -104,7 +104,7 @@ internal sealed partial class AccountingReportBuilder
             }
 
             results.Add(new(id, movement.RecordedAt, movement.Sequence, Party(account.OwnerId), kind,
-                signed, movement.BalanceAfterMinorUnits, movement.Description));
+                signed, movement.BalanceAfterMinorUnits, movement.Description, movement.AccountId));
         }
 
         return results.ToArray();
@@ -124,7 +124,7 @@ internal sealed partial class AccountingReportBuilder
             }
             else if (last is not null && (opening != 0 || last.RecordedAt >= data.Period.From))
             {
-                balances.Add(new(Party(account.OwnerId), last.RecordedAt, last.Description, opening, closing));
+                balances.Add(new(Party(account.OwnerId), last.RecordedAt, last.Description, opening, closing, account.Id));
             }
         }
 

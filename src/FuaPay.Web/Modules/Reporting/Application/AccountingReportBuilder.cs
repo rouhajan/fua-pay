@@ -15,7 +15,8 @@ using FuaPay.Web.Modules.Payments.Infrastructure.Persistence;
 
 namespace FuaPay.Web.Modules.Reporting.Application;
 
-internal sealed partial class AccountingReportBuilder(AccountingSnapshot data, Guid? classroomSource)
+internal sealed partial class AccountingReportBuilder(
+    AccountingSnapshot data, Guid? classroomSource, Guid? classroomUnit = null, CancellationToken cancellationToken = default)
 {
     private readonly List<AccountingProblem> _problems = [];
     private readonly List<AccountingCentreEvent> _centres = [];
@@ -52,13 +53,14 @@ internal sealed partial class AccountingReportBuilder(AccountingSnapshot data, G
             Problem("RECONCILIATION", "Platba vyžaduje ruční kontrolu.", "PaymentRecovery", row.Id, row.AmountMinorUnits);
         }
 
+        var allocation = ReadAllocation(acceptedPayments, acceptedReturns, ledgerComplete, openReturns);
         return new(data.Period, data.CapturedAt, data.Cutoff, data.RawTotals,
             acceptedPayments.Values.Concat(acceptedReturns.Values)
                 .Where(item => data.Includes(item.At)).OrderBy(item => item.At).ThenBy(item => item.Id).ToArray(),
             movements, balances, jobs, _centres.OrderBy(item => item.At).ThenBy(item => item.Id).ToArray(), data.Units,
             _problems.OrderBy(item => item.Code, StringComparer.Ordinal).ThenBy(item => item.Id).ToArray(),
             ledgerComplete, balances.Count(item => item.Opening != 0 && item.LastAt < data.Period.From),
-            incomplete, openReturns, _verifiedDocuments.Count, _boundaryEffects);
+            incomplete, openReturns, _verifiedDocuments.Count, _boundaryEffects, allocation);
     }
 
     private Dictionary<Guid, AccountingCardRow> ReadPayments()

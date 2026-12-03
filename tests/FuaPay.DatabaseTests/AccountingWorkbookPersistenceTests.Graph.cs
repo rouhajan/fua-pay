@@ -286,7 +286,8 @@ public sealed partial class AccountingWorkbookPersistenceTests
         }
     }
 
-    private static async Task SeedCanonicalGraphAsync(IServiceProvider services, ReportGraph graph, bool conflictingReturn)
+    private static async Task SeedCanonicalGraphAsync(IServiceProvider services, ReportGraph graph, bool conflictingReturn,
+        bool printableStatement = false)
     {
         using var budget = new CancellationTokenSource(Timeout);
         var ct = budget.Token;
@@ -312,6 +313,36 @@ public sealed partial class AccountingWorkbookPersistenceTests
         var creditReturnAt = At(3, 9);
         var manualAt = At(3, 10);
         var safeQAt = At(3, 11);
+        if (printableStatement)
+        {
+            foreach (var centre in new[] { graph.AuxiliaryUnit1, graph.AuxiliaryUnit2 })
+            {
+                var code = "X" + centre.ToString("N")[..6].ToUpperInvariant();
+                await unitRepo.AddAsync(new ServiceUnit(centre, code, "Syntetické středisko",
+                    ServiceType.LargeFormatPrint, setupAt, actor), ct);
+            }
+
+            var importedAt = At(2, 10);
+            await AddPaidAsync(graph.Wallet, graph.WalletRef, 12_000, marchTopUp, marchTopUp.AddSeconds(1), null, null);
+            await AddJobAsync(graph.CreditJob, oldUnit, 6_000, JobSettlementType.Credit, graph.CreditJob, jobCreditAt);
+            var wallet = new CreditAccount(graph.Account, graph.Owner);
+            wallet.Credit(graph.SafeQ, new Money(4_000), importedAt, "Synthetic prior SafeQ transfer");
+            wallet.Credit(graph.Wallet, new Money(12_000), marchTopUp, "Synthetic current card top-up");
+            wallet.Debit(graph.CreditJob, new Money(6_000), jobCreditAt, "Synthetic mixed funding");
+            wallet.Debit(graph.PrintDebit, new Money(2_000), printAt, "Synthetic classroom capture");
+            await services.GetRequiredService<ICreditAccountRepository>().AddAsync(wallet, ct);
+            var classroom = Reserve(2_000);
+            classroom.Capture(Guid.NewGuid(), graph.PrintDebit, printAt);
+            await services.GetRequiredService<IPrintReservationRepository>().AddAsync(classroom, ct);
+            var context = services.GetRequiredService<FuaPayDbContext>();
+            await context.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO credits.legacy_safeq_credit_transfers
+                  (command_id, administrator_user_id, owner_id, safeq_user_id, snapshot_sha256, amount_minor_units, accepted_at)
+                VALUES ({graph.SafeQ}, {graph.Owner}, {graph.Owner}, {graph.Owner.ToString("N")}, {new string('A', 64)}, 4000, {importedAt});
+                """, ct);
+            return;
+        }
+
         await AddJobAsync(graph.PriorJob, oldUnit, 15_000, JobSettlementType.DirectPayment, graph.PriorPayment, At(2, 12));
         await AddJobAsync(graph.BoundaryJob, newUnit, 10_000, JobSettlementType.DirectPayment, graph.BoundaryPayment, beforeMidnight);
         await AddJobAsync(graph.CreditJob, oldUnit, 6_000, JobSettlementType.Credit, graph.CreditJob, jobCreditAt);
@@ -478,7 +509,8 @@ public sealed partial class AccountingWorkbookPersistenceTests
                 (SELECT to_jsonb(c) FROM credits.accounts c WHERE c.id = {graph.Account}),
                 (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.sequence) FROM credits.movements m WHERE m.account_id = {graph.Account}),
                 (SELECT jsonb_agg(to_jsonb(pr) ORDER BY pr.id) FROM credits.print_reservations pr WHERE pr.credit_account_id = {graph.Account}),
-                (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM service_units.units u WHERE u.id IN ({graph.BoundaryUnit}, {graph.HistoricalUnit})),
+                (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM service_units.units u
+                    WHERE u.id IN ({graph.BoundaryUnit}, {graph.HistoricalUnit}, {graph.AuxiliaryUnit1}, {graph.AuxiliaryUnit2})),
                 (SELECT to_jsonb(m) FROM credits.manual_topup_commands m WHERE m.command_id = {graph.Manual}),
                 (SELECT to_jsonb(q) FROM credits.legacy_safeq_credit_transfers q WHERE q.command_id = {graph.SafeQ})
             )::text) AS "Value"
@@ -499,7 +531,7 @@ public sealed partial class AccountingWorkbookPersistenceTests
                     (SELECT id FROM payments.payments WHERE customer_user_id = {graph.Owner});
                 DELETE FROM payments.payments WHERE customer_user_id = {graph.Owner};
                 DELETE FROM jobs.jobs WHERE customer_user_id = {graph.Owner};
-                DELETE FROM service_units.units WHERE id IN ({graph.BoundaryUnit}, {graph.HistoricalUnit});
+                DELETE FROM service_units.units WHERE id IN ({graph.BoundaryUnit}, {graph.HistoricalUnit}, {graph.AuxiliaryUnit1}, {graph.AuxiliaryUnit2});
                 DELETE FROM credits.print_reservations WHERE credit_account_id = {graph.Account};
                 DELETE FROM credits.manual_topup_commands WHERE command_id = {graph.Manual};
                 DELETE FROM credits.legacy_safeq_credit_transfers WHERE command_id = {graph.SafeQ};
@@ -550,6 +582,8 @@ public sealed partial class AccountingWorkbookPersistenceTests
         public string BoundaryUnitCode => "A" + BoundaryUnit.ToString("N")[..6].ToUpperInvariant();
         public Guid HistoricalUnit { get; } = Guid.NewGuid();
         public string HistoricalUnitCode => "F" + HistoricalUnit.ToString("N")[..6].ToUpperInvariant();
+        public Guid AuxiliaryUnit1 { get; } = Guid.NewGuid();
+        public Guid AuxiliaryUnit2 { get; } = Guid.NewGuid();
         public Guid Wallet { get; } = Guid.NewGuid();
         public string WalletRef => Wallet.ToString("N")[..15];
         public Guid CreditJob { get; } = Guid.NewGuid();

@@ -32,18 +32,22 @@ public sealed partial class AccountingWorkbookExportService(
         try
         {
             var configured = configuration["AccountingWorkbook:ClassroomPrintSourceId"];
-            Guid? classroom = string.IsNullOrEmpty(configured) ? null : Guid.Parse(configured);
-            if (classroom == Guid.Empty)
-            {
-                throw new InvalidOperationException("Invalid accounting classroom source.");
-            }
+            var classroom = ParseId(configured);
+            var classroomUnit = ParseId(configuration["AccountingWorkbook:ClassroomServiceUnitId"]);
+            var statement = configuration.GetSection("AccountingWorkbook:Statement");
+            var centres = statement.GetSection("Centres").GetChildren()
+                .ToDictionary(item => item.Key, item => ParseId(item.Value), StringComparer.Ordinal);
+            var configuredUnits = AccountingStatement.CentreCells.Select(cell => centres.GetValueOrDefault(cell))
+                .Append(classroomUnit).OfType<Guid>().Distinct().ToArray();
 
             // The PostgreSQL read-only snapshot is fully disposed before rendering or audit.
-            var snapshot = await new EfAccountingWorkbookQueries(db).ReadAsync(period, cancellationToken);
+            var snapshot = await new EfAccountingWorkbookQueries(db).ReadAsync(period, cancellationToken, configuredUnits);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             budget.CancelAfter(TimeSpan.FromSeconds(30));
-            var report = new AccountingReportBuilder(snapshot, classroom).Build();
-            new AccountingWorkbookWriter(report, budget.Token).Write(output);
+            var report = new AccountingReportBuilder(snapshot, classroom, classroomUnit, budget.Token).Build();
+            var template = PrivateStatementTemplate.Load(statement["TemplatePath"], statement["TemplateSha256"], budget.Token);
+            var writer = new AccountingWorkbookWriter(report, budget.Token, centres, template);
+            writer.Write(output);
             budget.Token.ThrowIfCancellationRequested();
             output.Position = 0;
 
@@ -54,11 +58,11 @@ public sealed partial class AccountingWorkbookExportService(
 
             var run = Guid.NewGuid();
             var description = FormattableString.Invariant(
-                $"XLSX v1; period {period.Start:yyyy-MM-dd}..{period.End:yyyy-MM-dd}; captured {report.CapturedAt:O}; cutoff {report.Cutoff:O}; card {report.Card.Length}; movements {report.Movements.Length}; balances {report.Balances.Length}; jobs {report.Jobs.Length}; centre events {report.Centres.Length}; issues {report.Problems.Length}.");
+                $"XLSX v2; period {period.Start:yyyy-MM-dd}..{period.End:yyyy-MM-dd}; captured {report.CapturedAt:O}; cutoff {report.Cutoff:O}; card {report.Card.Length}; movements {report.Movements.Length}; balances {report.Balances.Length}; jobs {report.Jobs.Length}; centre events {report.Centres.Length}; issues {writer.IssueCount}.");
             await audit.WriteAsync(AuditEntry.ForUser(administrator, "export.accounting-workbook",
                 "export", run.ToString("D"), description, clock.GetUtcNow()), budget.Token);
             LogPrepared(logger, output.Length, Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-                report.Card.Length, report.Movements.Length, report.Problems.Length);
+                report.Card.Length, report.Movements.Length, writer.IssueCount);
 
             var download = new AccountingWorkbookDownload(output, FormattableString.Invariant(
                 $"fua-pay-ucetni-{period.Start:yyyy-MM-dd}--{period.End:yyyy-MM-dd}.xlsx"), Slot);
@@ -79,6 +83,9 @@ public sealed partial class AccountingWorkbookExportService(
             }
         }
     }
+
+    private static Guid? ParseId(string? value) =>
+        Guid.TryParse(value, out var id) && id != Guid.Empty ? id : null;
 
     [LoggerMessage(Level = LogLevel.Information,
         Message = "Accounting workbook prepared. Bytes: {Bytes}, ms: {Elapsed}, card: {Card}, movements: {Movements}, issues: {Issues}.")]

@@ -10,7 +10,9 @@ using FuaPay.Web.Modules.Reporting.Application;
 
 namespace FuaPay.Web.Modules.Reporting.Infrastructure.Xlsx;
 
-internal sealed partial class AccountingWorkbookWriter(AccountingReport report, CancellationToken cancellationToken)
+internal sealed partial class AccountingWorkbookWriter(AccountingReport report, CancellationToken cancellationToken,
+    IReadOnlyDictionary<string, Guid?>? statementCentres = null,
+    PrivateStatementTemplate? template = null)
 {
     private const string ResourcePrefix = "FuaPay.Web.Modules.Reporting.Infrastructure.Xlsx.";
 
@@ -18,10 +20,26 @@ internal sealed partial class AccountingWorkbookWriter(AccountingReport report, 
     private readonly List<MergeCell> _summaryMerges = [];
     private readonly List<MergeCell> _controlMerges = [];
     private readonly List<MergeCell> _centreMerges = [];
+    private readonly List<Hyperlink> _centreLinks = [];
+    private readonly List<AccountingProblem> _statementProblems = [];
+    private bool _statementReady;
+    private uint _styleOffset;
     private int _rowCount;
+
+    public int IssueCount => report.Problems.Length + report.Allocation.Problems.Length + _statementProblems.Count;
 
     public void Write(Stream output)
     {
+        var amounts = AccountingStatement.Build(report, statementCentres, _statementProblems);
+        using var prepared = amounts is null ? null : template?.Prepare(report.Period, amounts, cancellationToken);
+        if (prepared is null && (amounts is not null || template is null))
+        {
+            _statementProblems.Add(new("STATEMENT_TEMPLATE", "Chybí schválená šablona nebo neodpovídá očekávanému formátu.",
+                "Soukromá šablona"));
+        }
+        _statementReady = prepared is not null;
+        _rowCount = prepared is null ? 0 : PrivateStatementTemplate.MaximumOutputRows;
+
         using var workbook = SpreadsheetDocument.Create(output, SpreadsheetDocumentType.Workbook);
         var part = workbook.AddWorkbookPart();
         part.Workbook = new Workbook(new BookViews(new WorkbookView { ActiveTab = 0U, FirstSheet = 0U }), new Sheets());
@@ -29,18 +47,40 @@ internal sealed partial class AccountingWorkbookWriter(AccountingReport report, 
         {
             part.AddNewPart<WorkbookStylesPart>().FeedData(styles);
         }
-        using (var theme = Resource("AccountingWorkbookTheme.xml"))
+        if (prepared is not null)
         {
+            var source = prepared.WorkbookPart!;
+            var generated = part.WorkbookStylesPart!;
+            var combined = (Stylesheet)source.WorkbookStylesPart!.Stylesheet!.CloneNode(true);
+            _styleOffset = PrivateStatementStyles.AppendReportStyles(combined, generated.Stylesheet!);
+            generated.Stylesheet = combined;
+            combined.Save();
+            part.AddPart(source.ThemePart!);
+        }
+        else
+        {
+            using var theme = Resource("AccountingWorkbookTheme.xml");
             part.AddNewPart<ThemePart>().FeedData(theme);
         }
 
         Add(part, 1, "Platby ČSOB", [24, 23, 21, 24, 17, 17, 17], 0, 5, Card, _cardLinks);
         Add(part, 2, "Přehled", [23, 13, 13, 14, 13, 16, 20], 0, 4, Summary, extraMerges: _summaryMerges);
-        Add(part, 3, "Pohyby kreditu", [23, 22, 33, 22, 18, 20, 51, 40], 3, 5, Credit);
-        Add(part, 4, "Zůstatky", [29, 40, 25, 22, 31], 2, 5, Balances);
+        Add(part, 3, "Pohyby kreditu", [23, 22, 33, 22, 18, 20, 51, 40, 40, 13, 20, 20, 20, 20, 20, 20, 40], 3, 5, Credit);
+        Add(part, 4, "Zůstatky", [29, 40, 25, 22, 31, 40, 20, 20, 20, 20, 20, 20, 20, 20, 20, 24, 20, 20], 2, 5, Balances);
         Add(part, 5, "Zakázky", [25, 22, 22, 31, 21, 22], 0, 0, Jobs);
         Add(part, 6, "Kontroly", [42, 27, 76, 27], 0, 5, Controls, extraMerges: _controlMerges);
-        Add(part, 7, "Střediska", [29, 22, 20, 20, 20, 20, 20, 44, 38], 0, 5, Centres, extraMerges: _centreMerges);
+        Add(part, 7, "Střediska", [29, 22, 20, 20, 20, 20, 20, 44, 38, 20, 20, 20, 20, 20, 20, 38, 40],
+            0, 5, Centres, _centreLinks, _centreMerges);
+        if (prepared is not null)
+        {
+            PrivateStatementTemplate.Append(part, prepared);
+        }
+        else
+        {
+            Add(part, 8, "Hlášení tržeb", [36, 34, 30, 30, 24, 24, 24], 0, 0,
+                writer => Row(writer, 4, 25, ["NEÚPLNÉ – hlášení k tisku není k dispozici. Podrobnosti na listu Kontroly."], [10]),
+                extraMerges: [new MergeCell { Reference = "A4:G4" }]);
+        }
         part.Workbook.Save();
     }
 
@@ -126,7 +166,7 @@ internal sealed partial class AccountingWorkbookWriter(AccountingReport report, 
         for (var i = 0; i < values.Length; ++i)
         {
             var address = $"{(char)('A' + i)}{index}";
-            row.Append(Cell(address, styles[i], values[i]));
+            row.Append(Cell(address, checked(_styleOffset + styles[i]), values[i]));
         }
 
         writer.WriteElement(row);

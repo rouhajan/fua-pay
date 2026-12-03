@@ -14,9 +14,9 @@ internal sealed record AccountingCardRow(
     Guid? DocumentId, string PayId, long OrderNumber, long Received, long Returned, bool Wallet);
 internal sealed record AccountingMovementRow(
     Guid Id, DateTimeOffset At, long Sequence, AccountingParty Party, AccountingMovementKind Kind,
-    long SignedAmount, long Balance, string Description);
+    long SignedAmount, long Balance, string Description, Guid AccountId);
 internal sealed record AccountingBalanceRow(
-    AccountingParty Party, DateTimeOffset LastAt, string LastDescription, long Opening, long Closing);
+    AccountingParty Party, DateTimeOffset LastAt, string LastDescription, long Opening, long Closing, Guid AccountId);
 internal sealed record AccountingJobRow(JobEntity Job, ServiceUnitEntity? Unit, AccountingParty Party, string PaymentStatus,
     bool Paid);
 internal sealed record AccountingCentreEvent(Guid Id, DateTimeOffset At, string Key, string? UnitCode, string Name,
@@ -28,7 +28,8 @@ internal sealed record AccountingReport(
     AccountingCardRow[] Card,
     AccountingMovementRow[] Movements, AccountingBalanceRow[] Balances, AccountingJobRow[] Jobs,
     AccountingCentreEvent[] Centres, ServiceUnitEntity[] Units, AccountingProblem[] Problems, bool LedgerComplete, int CarriedAccounts,
-    int UnsuccessfulAttempts, int OpenReturns, int VerifiedDocuments, int CrossBoundaryEffects)
+    int UnsuccessfulAttempts, int OpenReturns, int VerifiedDocuments, int CrossBoundaryEffects,
+    AccountingAllocation Allocation)
 {
     public long Received => Card.Sum(item => item.Received);
     public long Returned => Card.Sum(item => item.Returned);

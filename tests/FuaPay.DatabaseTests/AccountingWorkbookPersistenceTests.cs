@@ -73,7 +73,7 @@ public sealed partial class AccountingWorkbookPersistenceTests(
             XNamespace sx = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
             var sheets = Xml(file, "xl/workbook.xml").Descendants(sx + "sheet")
                 .Select(item => (string?)item.Attribute("name"));
-            Assert.Equal(["Platby ČSOB", "Přehled", "Pohyby kreditu", "Zůstatky", "Zakázky", "Kontroly", "Střediska"], sheets);
+            Assert.Equal(["Platby ČSOB", "Přehled", "Pohyby kreditu", "Zůstatky", "Zakázky", "Kontroly", "Střediska", "Hlášení tržeb"], sheets);
             var movementText = Xml(file, "xl/worksheets/sheet3.xml").Descendants(sx + "t").Select(item => item.Value);
             Assert.Contains("Synthetic opening report row", movementText);
             Assert.DoesNotContain("Synthetic concurrently committed row", movementText);
@@ -97,6 +97,62 @@ public sealed partial class AccountingWorkbookPersistenceTests(
         finally
         {
             await DeleteFixturesAsync(owner, late);
+        }
+    }
+
+    [Fact]
+    public async Task HistoricalSafeQIsVisibleAsCarriedFundingWithoutEnteringPeriodMovementsOrBankIncome()
+    {
+        var owner = Guid.NewGuid();
+        try
+        {
+            await SeedAsync(owner, 1_755, "Synthetic historical transfer");
+            await using var scope = factory.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<FuaPayDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO credits.legacy_safeq_credit_transfers
+                    (command_id, administrator_user_id, owner_id, safeq_user_id, snapshot_sha256, amount_minor_units, accepted_at)
+                SELECT m.operation_id, {owner}, {owner}, {owner.ToString("N")}, {new string('A', 64)}, m.amount_minor_units, m.recorded_at
+                FROM credits.movements AS m JOIN credits.accounts AS a ON a.id = m.account_id
+                WHERE a.owner_id = {owner};
+                """);
+
+            var writes = new ReportWriteObserver();
+            using var authenticated = CreateApp(owner);
+            using var app = authenticated.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+                services.ConfigureDbContext<FuaPayDbContext>(options => options.AddInterceptors(writes))));
+            using var client = CreateClient(app, owner);
+            using var form = new FormUrlEncodedContent([new("WorkbookMonth", "2026-03"),
+                new("__RequestVerificationToken", await TokenAsync(client))]);
+            using var response = await client.PostAsync(Handler, form);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+            using var workbook = new ZipArchive(new MemoryStream(await response.Content.ReadAsByteArrayAsync()));
+            var accountId = await db.CreditAccounts.Where(row => row.OwnerId == owner).Select(row => row.Id).SingleAsync();
+            var balance = Assert.Single(Worksheet(workbook, 4).Rows, row => row.Value("F") == accountId.ToString("D"));
+            Assert.Equal(17.55m, balance.Money("H"));
+            Assert.Equal(0m, balance.Money("I"));
+            Assert.Equal(17.55m, balance.Money("L"));
+            Assert.Equal(0m, balance.Money("R"));
+            Assert.DoesNotContain(Worksheet(workbook, 3).Rows, row => row.Value("I") == accountId.ToString("D"));
+            Assert.Equal(0m, Worksheet(workbook, 2).Money("G9"));
+            Assert.Equal(0m, Worksheet(workbook, 2).Money("G19"));
+            Assert.Equal(1, writes.AuditWrites);
+            Assert.Empty(writes.OtherWrites);
+            Assert.Equal(1_755, await db.CreditAccounts.Where(row => row.OwnerId == owner).Select(row => row.BalanceMinorUnits).SingleAsync());
+        }
+        finally
+        {
+            try
+            {
+                await using var scope = factory.Services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<FuaPayDbContext>();
+                await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM credits.legacy_safeq_credit_transfers WHERE owner_id = {owner}");
+            }
+            finally
+            {
+                await DeleteFixturesAsync(owner);
+            }
         }
     }
 

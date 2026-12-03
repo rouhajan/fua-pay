@@ -11,12 +11,13 @@ using Microsoft.EntityFrameworkCore;
 
 namespace FuaPay.Web.Modules.Reporting.Infrastructure.Persistence;
 
-internal sealed class EfAccountingWorkbookQueries(FuaPayDbContext db)
+internal sealed partial class EfAccountingWorkbookQueries(FuaPayDbContext db)
 {
     private const int SourceLimit = 10_000;
     private const int HistoryLimit = 100_000;
 
-    public async Task<AccountingSnapshot> ReadAsync(AccountingPeriod period, CancellationToken cancellationToken)
+    public async Task<AccountingSnapshot> ReadAsync(AccountingPeriod period, CancellationToken cancellationToken,
+        Guid[]? configuredUnits = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(30));
@@ -87,7 +88,7 @@ internal sealed class EfAccountingWorkbookQueries(FuaPayDbContext db)
         var relatedJobs = payments.Where(item => item.JobId.HasValue)
             .Select(item => item.JobId!.Value).Concat(returnedJobs).Concat(jobIds).Concat(movementOps).Distinct().ToArray();
         var jobs = await ReadAsync(db.Jobs.Where(item => relatedJobs.Contains(item.Id)), token);
-        var unitIds = jobs.Select(item => item.ServiceUnitId).Distinct().ToArray();
+        var unitIds = jobs.Select(item => item.ServiceUnitId).Concat(configuredUnits ?? []).Distinct().ToArray();
         var units = await ReadAsync(db.ServiceUnits.Where(item => item.Status == (int)ServiceUnitStatus.Active || unitIds.Contains(item.Id)), token);
         var paymentIds = payments.Select(item => item.Id).ToArray();
         var initiations = await ReadAsync(db.PaymentInitiations.Where(item => paymentIds.Contains(item.PaymentId))
@@ -104,7 +105,8 @@ internal sealed class EfAccountingWorkbookQueries(FuaPayDbContext db)
         var documents = await ReadAsync(db.FinancialDocuments.Where(item =>
             (item.SourceType == (int)FinancialDocumentSourceType.Payment && paymentIds.Contains(item.SourceId)) ||
             (item.SourceType == (int)FinancialDocumentSourceType.ManualCreditTopUp && manualIds.Contains(item.SourceId))), token);
-        var safeQ = await ReadAsync(db.LegacySafeQCreditTransfers.Where(item => movementOps.Contains(item.CommandId)), token);
+        var safeQ = await ReadAsync(db.LegacySafeQCreditTransfers.Where(item => movementOps.Contains(item.CommandId) ||
+            (item.AcceptedAt >= from && item.AcceptedAt < cutoff)), token);
         var adjustments = await ReadAsync(db.CreditAdjustmentCommands.Where(item => movementOps.Contains(item.CommandId)), token);
         var prints = await ReadAsync(db.PrintReservations.Where(item => item.Status == (int)PrintReservationStatus.Captured &&
             ((item.StateChangedAt >= from && item.StateChangedAt < cutoff) ||
@@ -112,10 +114,22 @@ internal sealed class EfAccountingWorkbookQueries(FuaPayDbContext db)
         var userIds = accounts.Select(item => item.OwnerId).Concat(jobs.Select(item => item.CustomerUserId))
             .Distinct().ToArray();
         var users = await ReadAsync(db.AccessUsers.Where(item => userIds.Contains(item.Id)), token);
-        await transaction.CommitAsync(token);
-
-        return new(period, capturedAt, cutoff, raw, accounts, movements, payments, initiations, recoveries,
+        var snapshot = new AccountingSnapshot(period, capturedAt, cutoff, raw, accounts, movements, payments, initiations, recoveries,
             returns, attempts, jobs, units, documents, manualTopUps, safeQ, adjustments, prints, users);
+        try
+        {
+            if (movements.Any(row => row.RecordedAt < from))
+            {
+                snapshot = snapshot with { HistoricalEvidence = await ReadHistoricalEvidence(from, cutoff, token) };
+            }
+        }
+        catch (AccountingWorkbookLimitException)
+        {
+            snapshot = snapshot with { HistoricalEvidenceLimitReached = true };
+        }
+
+        await transaction.CommitAsync(token);
+        return snapshot;
     }
 
     private static async Task<T[]> ReadAsync<T>(IQueryable<T> query, CancellationToken cancellationToken,
