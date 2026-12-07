@@ -7,9 +7,10 @@ using System.Xml.Linq;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
-using Drawing = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 using FuaPay.Web.Modules.Reporting.Application;
+
+using Drawing = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 namespace FuaPay.Web.Modules.Reporting.Infrastructure.Xlsx;
 
@@ -137,7 +138,9 @@ internal sealed class PrivateStatementTemplate
         var worksheet = destination.AddPart(source.WorksheetParts.Single());
         destination.Workbook!.Sheets!.Append(new Sheet
         {
-            SheetId = 8, Name = SheetName, Id = destination.GetIdOfPart(worksheet)
+            SheetId = 8,
+            Name = SheetName,
+            Id = destination.GetIdOfPart(worksheet)
         });
     }
 
@@ -212,7 +215,8 @@ internal sealed class PrivateStatementTemplate
     {
         using var reader = XmlReader.Create(stream, new XmlReaderSettings
         {
-            DtdProcessing = DtdProcessing.Prohibit, MaxCharactersInDocument = InflatedLimit
+            DtdProcessing = DtdProcessing.Prohibit,
+            MaxCharactersInDocument = InflatedLimit
         });
         return XDocument.Load(reader);
     }

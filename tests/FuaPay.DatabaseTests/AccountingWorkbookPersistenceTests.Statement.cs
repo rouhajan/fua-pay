@@ -177,7 +177,9 @@ public sealed partial class AccountingWorkbookPersistenceTests
 
         static Cell Label(string address, string text) => new(new InlineString(new Text(text)))
         {
-            CellReference = address, StyleIndex = 5U, DataType = CellValues.InlineString
+            CellReference = address,
+            StyleIndex = 5U,
+            DataType = CellValues.InlineString
         };
     }
 }

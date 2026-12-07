@@ -6,10 +6,10 @@ using DocumentFormat.OpenXml.Spreadsheet;
 using DocumentFormat.OpenXml.Validation;
 
 using FuaPay.Web.Modules.Credits.Infrastructure.Persistence;
-using FuaPay.Web.Modules.ServiceUnits.Infrastructure.Persistence;
-
 using FuaPay.Web.Modules.Reporting.Application;
 using FuaPay.Web.Modules.Reporting.Infrastructure.Xlsx;
+using FuaPay.Web.Modules.ServiceUnits.Infrastructure.Persistence;
+
 using A = DocumentFormat.OpenXml.Drawing;
 using D = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
@@ -70,7 +70,10 @@ public sealed partial class AccountingWorkbookTests
         var april = AccountingPeriod.Parse("2026-04", null, null)!;
         var report = new AccountingReportBuilder(source with
         {
-            Period = april, CapturedAt = april.Until.AddDays(2), Cutoff = april.Until, RawTotals = new(0, 0, 0, 0),
+            Period = april,
+            CapturedAt = april.Until.AddDays(2),
+            Cutoff = april.Until,
+            RawTotals = new(0, 0, 0, 0),
             Jobs = source.Jobs.Where(job => job.Id != Id(41)).ToArray(),
             HistoricalEvidence = source.HistoricalEvidence! with { Jobs = source.Jobs.Where(job => job.Id == Id(41)).ToArray() }
         }, Id(61), Id(62)).Build();
@@ -80,7 +83,10 @@ public sealed partial class AccountingWorkbookTests
 
         var aprilSource = source with
         {
-            Period = april, CapturedAt = april.Until.AddDays(2), Cutoff = april.Until, RawTotals = new(0, 0, 0, 0)
+            Period = april,
+            CapturedAt = april.Until.AddDays(2),
+            Cutoff = april.Until,
+            RawTotals = new(0, 0, 0, 0)
         };
         report = new AccountingReportBuilder(aprilSource, Id(61), Id(62)).Build();
         Assert.Empty(report.Allocation.Problems);
@@ -99,7 +105,8 @@ public sealed partial class AccountingWorkbookTests
         aprilSource.Movements.Single(item => item.OperationId == Id(46)).BalanceAfterMinorUnits += 6_000;
         var duplicate = aprilSource with
         {
-            Movements = [.. aprilSource.Movements, extra], Returns = [.. aprilSource.Returns, Return(66, 2, 34, 6_000, job: 41)]
+            Movements = [.. aprilSource.Movements, extra],
+            Returns = [.. aprilSource.Returns, Return(66, 2, 34, 6_000, job: 41)]
         };
         var refused = new AccountingReportBuilder(duplicate, Id(61), Id(62)).Build();
         Assert.True(refused.LedgerComplete);
@@ -265,7 +272,10 @@ public sealed partial class AccountingWorkbookTests
 
     private static Dictionary<string, Guid?> Mapping() => new()
     {
-        ["G24"] = Id(60), ["G25"] = Id(71), ["G26"] = Id(72), ["G27"] = Id(62)
+        ["G24"] = Id(60),
+        ["G25"] = Id(71),
+        ["G26"] = Id(72),
+        ["G27"] = Id(62)
     };
 
     private static AccountingSnapshot FundedExample(long historical = 7_000)
@@ -288,7 +298,9 @@ public sealed partial class AccountingWorkbookTests
                 Move(11, 3, 40_000, 3, historical + 60_000), Move(22, 4, -20_000, 4, historical + 40_000),
                 Move(41, 5, -6_000, 5, historical + 34_000), Move(42, 6, -2_000, 6, historical + 32_000),
                 Move(26, 33, 6_000, 7, historical + 38_000), future, carried],
-            SafeQTransfers = [], ManualTopUps = [], Adjustments = [],
+            SafeQTransfers = [],
+            ManualTopUps = [],
+            Adjustments = [],
             Units = [.. source.Units,
                 new ServiceUnitEntity { Id = Id(71), Code = "SYN1", DisplayName = "Synthetic 1" },
                 new ServiceUnitEntity { Id = Id(72), Code = "SYN2", DisplayName = "Synthetic 2" }],
@@ -298,8 +310,12 @@ public sealed partial class AccountingWorkbookTests
 
         static LegacySafeQCreditTransferEntity SafeQ(int operation, int owner, long amount) => new()
         {
-            CommandId = Id(operation), OwnerId = Id(owner), AdministratorUserId = Id(73),
-            AmountMinorUnits = amount, AcceptedAt = At(0), SnapshotSha256 = new string('A', 64),
+            CommandId = Id(operation),
+            OwnerId = Id(owner),
+            AdministratorUserId = Id(73),
+            AmountMinorUnits = amount,
+            AcceptedAt = At(0),
+            SnapshotSha256 = new string('A', 64),
             SafeQUserId = $"synthetic-{owner}"
         };
     }
@@ -370,7 +386,7 @@ public sealed partial class AccountingWorkbookTests
             }
             sheet.Worksheet = new Worksheet(new SheetDimension { Reference = "B1:G38" },
                 new SheetViews(new SheetView(new Selection { ActiveCell = "H27", SequenceOfReferences = new() { InnerText = "H27" } })
-                    { WorkbookViewId = 0U }), new SheetFormatProperties { DefaultRowHeight = 14.5 },
+                { WorkbookViewId = 0U }), new SheetFormatProperties { DefaultRowHeight = 14.5 },
                 new Columns(new Column { Min = 2U, Max = 2U, Width = 44, CustomWidth = true }), rows,
                 merges,
                 new PageMargins { Left = 0.7, Right = 0.7, Top = 1.25, Bottom = 0.8, Header = 0.3, Footer = 0.3 },
@@ -385,11 +401,16 @@ public sealed partial class AccountingWorkbookTests
 
         static Cell Shared(string address, int index) => new()
         {
-            CellReference = address, StyleIndex = 1U, DataType = CellValues.SharedString, CellValue = new CellValue(index)
+            CellReference = address,
+            StyleIndex = 1U,
+            DataType = CellValues.SharedString,
+            CellValue = new CellValue(index)
         };
         Cell Total(string address, string formula) => new()
         {
-            CellReference = address, StyleIndex = 1U, CellFormula = new CellFormula(formula),
+            CellReference = address,
+            StyleIndex = 1U,
+            CellFormula = new CellFormula(formula),
             CellValue = variant == "old-cache" ? new CellValue(99) : null
         };
     }
