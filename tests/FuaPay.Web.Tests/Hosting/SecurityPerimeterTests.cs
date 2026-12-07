@@ -839,6 +839,21 @@ public sealed class SecurityPerimeterTests :
             GetContentSecurityPolicyDirective(
                 response,
                 "form-action"));
+
+        using var scope = factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        Assert.IsType<CsobGatewayClient>(services.GetRequiredService<ICsobGatewayClient>());
+        Assert.IsType<CsobGatewayClient>(services.GetRequiredService<ICsobVerifiedStatusClient>());
+        Assert.IsType<CsobPaymentReconciliationService>(services.GetRequiredService<ICsobPaymentReconciliationService>());
+        Assert.IsType<CsobGatewaySignature>(services.GetRequiredService<ICsobGatewaySignature>());
+        var handler = services.GetRequiredService<IHttpMessageHandlerFactory>()
+            .CreateHandler(nameof(ICsobGatewayClient));
+        while (handler is DelegatingHandler { InnerHandler: { } inner })
+        {
+            handler = inner;
+        }
+
+        Assert.False(Assert.IsType<HttpClientHandler>(handler).AllowAutoRedirect);
     }
 
     [Fact]
