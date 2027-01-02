@@ -1,5 +1,20 @@
 # FUA Pay — projektový stav a plán
 
+## Aktuální stav zdrojového kódu — 2. 1. 2027
+
+- Stabilizační R1 je integrováno do `main` prostřednictvím [#138](https://github.com/rouhajan/fua-pay/pull/138). Merge commit: `56aff634b1a5a3bddf4a3f89f3e9857ccf728553`; jeho Git tree `287fd43fdbe0df1be9e201e3e2324eb342da50a1` odpovídá testovanému merge tree.
+- [CI kandidáta](https://github.com/rouhajan/fua-pay/actions/runs/52787338527) a [CodeQL kandidáta](https://github.com/rouhajan/fua-pay/actions/runs/52787338453) uspěly; kontrolní [CI main](https://github.com/rouhajan/fua-pay/actions/runs/53318065007) a [CodeQL main](https://github.com/rouhajan/fua-pay/actions/runs/53318064863) rovněž uspěly.
+- Rozsah: kumulativní stabilizační kandidát F4, servis .NET 10 [#136](https://github.com/rouhajan/fua-pay/issues/136) a cílená konfigurace rutinního EF logování [#137](https://github.com/rouhajan/fua-pay/issues/137). Nové změny aplikačního kódu nejsou předmětem tohoto dokumentačního checkpointu.
+- Auditní historie: [#108](https://github.com/rouhajan/fua-pay/issues/108). Stav jednotlivých úkolů sleduj v příslušných issues; zejména [#105](https://github.com/rouhajan/fua-pay/issues/105) a [#111](https://github.com/rouhajan/fua-pay/issues/111) nevykládej jako automaticky vyřešené jen proto, že R1 bylo sloučeno.
+- Další vývoj: pouze doložený nález nebo odsouhlasený požadavek, s finančními invarianty a procesem podle [AGENTS.md](../AGENTS.md). Oddělené úkoly pro FUA Print a aktualizace závislostí nepatří automaticky do R1.
+- Tento rozcestník popisuje veřejně ověřitelný stav zdrojů a CI, nikoli aktuální identitu běžících služeb ani provozní akceptaci. Provozní evidence se vede odděleně; při dalším zásahu ověř skutečný stav a vyžádej samostatné schválení.
+
+---
+
+## Archiv předchozích checkpointů
+
+Následující záznamy jsou historická evidence před integrací R1, nikoli aktuální pokyny k nasazení nebo status otevřených bran. Zachovávají tehdejší výsledky, omezení a odkazy.
+
 > **F4, 3. 12. 2026.** Nezávislá revize finálního delta nad zmrazeným #132 (`a294efcc10946dd5e28c9ff52a9e86cb49b6a310`) prošla pro přípravu společného kandidáta a CI. Lokálně prošlo **1 309/1 309 Web** a podle výsledku vlastníka **438/438 DB** na nové izolované PostgreSQL 16.15, včetně pozitivního PG/HTTP testu osmého bezhotovostního listu. Předchozí socketová chyba při úklidu archivního testu se při úplném opakování neprojevila. Její příčina nebyla potvrzena. Další krok je úplné CI kandidáta `candidate/stabilization-final-f4` (očekáváno 1 309 Web a 438 DB na každé PG16.15 a PG18.4), kontrola CodeQL a artefaktu. Soukromá přejímka s autorizovaným účetním podkladem a náhledem tisku v Excelu a samostatné provozní brány zůstávají otevřené. [Finální revize #107](https://github.com/rouhajan/fua-pay/issues/107#issuecomment-7388884640)
 
 > **Aktuální checkpoint – 2. 12. 2026: R3/C1 přijato pro společné CI, HOLD před stagingem.** Pravidla: [AGENTS.md](../AGENTS.md); evidence [#108](https://github.com/rouhajan/fua-pay/issues/108). Main ověřen na `830b32fe47cad1f19e58a794a1b8f3532f4ab195`; živá produkce a původní lokální vývojový strom UNKNOWN. Vlastník povolil izolovaný vývoj, draft PR a CI, nikoli merge nebo nasazení.
