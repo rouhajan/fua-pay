@@ -8,8 +8,10 @@ using FuaPay.Web.Modules.Jobs.Domain;
 using FuaPay.Web.Modules.Payments.Application;
 using FuaPay.Web.Modules.Payments.Domain;
 using FuaPay.Web.Modules.Payments.Infrastructure.Csob;
+using FuaPay.Web.Modules.Payments.Infrastructure.Persistence;
 
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -562,6 +564,94 @@ public sealed class CsobCardJobSettlementReturnPersistenceTests :
         }
     }
 
+    [Theory]
+    [InlineData(false, "none")]
+    [InlineData(true, "none")]
+    [InlineData(false, "before-confirm")]
+    [InlineData(true, "before-confirm")]
+    [InlineData(false, "after-confirm")]
+    [InlineData(true, "after-confirm")]
+    public async Task VerifiedRefund_RetainsExactEvidenceAcrossConfirmationFault(
+        bool partial, string mode)
+    {
+        var scenario = await SeedScenarioAsync();
+        var fault = new RefundCommitFault(mode);
+        var operationId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        const long partialAmount = 2_500;
+        var fullCommand = new CardJobSettlementReturnCommand(operationId, scenario.PaymentId,
+            adminId, "Synthetic full refund with verified evidence");
+        var partialCommand = new CardJobPartialRefundCommand(operationId, scenario.PaymentId,
+            adminId, partialAmount, "Synthetic partial refund with verified evidence");
+        using var bank = new SyntheticSignedRefundGateway(scenario.PayId,
+            partial ? partialAmount : null, TestTime, fault.Arm);
+        using var hooked = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.ConfigureDbContext<FuaPayDbContext>(options => options.AddInterceptors(fault))));
+
+        async Task<CardJobSettlementReturnResult> Run(WebApplicationFactory<Program> host)
+        {
+            using var scope = host.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            var execution = new CsobRefundExecution(bank.Client, services.GetRequiredService<IServiceScopeFactory>());
+            var service = CreateService(services, bank.Client, execution);
+            return partial ? await service.PartialRefundAsync(partialCommand) : await service.ReturnAsync(fullCommand);
+        }
+
+        try
+        {
+            var completed = mode is "none" or "after-confirm";
+            var expectedOutcome = completed
+                ? partial ? CardJobSettlementReturnOutcome.PartialRefundCompleted : CardJobSettlementReturnOutcome.RefundCompleted
+                : CardJobSettlementReturnOutcome.RequiresAttention;
+            var first = await Run(hooked);
+            Assert.Equal(expectedOutcome, first.Outcome);
+            Assert.Equal(mode == "none" ? 0 : 1, fault.Injections);
+            Assert.Equal(1, bank.RefundCalls);
+            Assert.Equal(partial ? 0 : 1, bank.ReverseCalls);
+            Assert.Equal(0, bank.StatusCalls);
+
+            CsobRefundEvidence firstEvidence;
+            using (var read = _factory.Services.CreateScope())
+            {
+                var services = read.ServiceProvider;
+                var returned = Assert.IsType<SettlementReturn>(await services.GetRequiredService<ISettlementReturnRepository>()
+                    .FindByRequestIdAsync(operationId));
+                Assert.Equal(completed ? SettlementReturnState.Completed : SettlementReturnState.RequiresAttention, returned.State);
+                var history = await services.GetRequiredService<ISettlementReturnProviderAttemptRepository>()
+                    .ListBySettlementReturnIdAsync(returned.Id);
+                var attempt = Assert.Single(history, item => item.Operation == SettlementReturnProviderOperation.Refund);
+                Assert.Equal(completed ? SettlementReturnProviderAttemptState.Confirmed : SettlementReturnProviderAttemptState.Uncertain, attempt.State);
+                firstEvidence = Assert.IsType<CsobRefundEvidence>(
+                    await services.GetRequiredService<ICsobRefundEvidenceStore>().FindAsync(attempt.Id));
+                Assert.Equal(operationId, firstEvidence.RequestId);
+                Assert.Equal(scenario.PaymentId, firstEvidence.OriginalPaymentId);
+                Assert.Equal(adminId, firstEvidence.AdministratorUserId);
+                Assert.Equal(partial ? partialAmount : scenario.Amount.MinorUnits, firstEvidence.AmountMinorUnits);
+                Assert.Equal(partial, firstEvidence.IsPartial);
+                Assert.Equal(10, firstEvidence.PaymentStatus);
+                Assert.Equal(1, await CountAuditEventsAsync(services, returned.Id, EfCsobRefundEvidenceStore.RecordedAction));
+            }
+
+            var replay = await Run(_factory);
+            Assert.Equal(expectedOutcome, replay.Outcome);
+            Assert.Equal(first.SettlementReturnId, replay.SettlementReturnId);
+            Assert.Equal(1, bank.RefundCalls);
+            Assert.Equal(partial ? 0 : 1, bank.ReverseCalls);
+            Assert.Equal(completed ? 0 : 1, bank.StatusCalls);
+            using var final = _factory.Services.CreateScope();
+            var finalServices = final.ServiceProvider;
+            Assert.Equal(firstEvidence, await finalServices.GetRequiredService<ICsobRefundEvidenceStore>().FindAsync(firstEvidence.AttemptId));
+            Assert.Equal(1, await CountAuditEventsAsync(finalServices, first.SettlementReturnId, EfCsobRefundEvidenceStore.RecordedAction));
+            var finalReturn = Assert.IsType<SettlementReturn>(await finalServices.GetRequiredService<ISettlementReturnRepository>()
+                .FindByRequestIdAsync(operationId));
+            Assert.Equal(completed ? SettlementReturnState.Completed : SettlementReturnState.RequiresAttention, finalReturn.State);
+        }
+        finally
+        {
+            await DeleteScenarioAsync(scenario);
+        }
+    }
+
     private async Task<CardJobSettlementReturnResult> RunAsync(
         CardJobSettlementReturnCommand command,
         ICsobGatewayClient gateway)
@@ -648,7 +738,8 @@ public sealed class CsobCardJobSettlementReturnPersistenceTests :
 
     private static CsobCardJobSettlementReturnService CreateService(
         IServiceProvider services,
-        ICsobGatewayClient gateway)
+        ICsobGatewayClient gateway,
+        ICsobRefundExecution? refundExecution = null)
     {
         var returnRepository = services.GetRequiredService<
             ISettlementReturnRepository>();
@@ -676,6 +767,7 @@ public sealed class CsobCardJobSettlementReturnPersistenceTests :
             services.GetRequiredService<IApplicationTransaction>(),
             services.GetRequiredService<IAuditTrail>(),
             gateway,
+            refundExecution ?? new SyntheticRefundExecution(gateway),
             timeProvider);
     }
 

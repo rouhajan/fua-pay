@@ -33,7 +33,7 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
     public async Task EvidenceBeforeStatusReconciliation_ExpiresWithoutFinancialEffects()
     {
         var payment = CreatePendingTopUp("payevidence001");
-        var gateway = new SequencedStatusGateway();
+        using var gateway = new SequencedStatusGateway();
 
         try
         {
@@ -64,7 +64,7 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
             customerUserId,
             jobId,
             "payfailed00001");
-        var gateway = new SequencedStatusGateway();
+        using var gateway = new SequencedStatusGateway();
 
         try
         {
@@ -103,7 +103,7 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
     public async Task EvidenceDuringInFlightClaim_CannotBeCompletedByStaleClaim()
     {
         var payment = CreatePendingTopUp("payinflight001");
-        var gateway = new SequencedStatusGateway(blockFirstCall: true);
+        using var gateway = new SequencedStatusGateway(blockFirstCall: true);
 
         try
         {
@@ -147,7 +147,7 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
     public async Task DuplicateExpiryEvidenceAfterCompletedFailure_IsIdempotent()
     {
         var payment = CreatePendingTopUp("payduplicate01");
-        var gateway = new SequencedStatusGateway();
+        using var gateway = new SequencedStatusGateway();
         var expiry = CreateVerifiedExpiryReturn(payment.ProviderReference!);
 
         try
@@ -179,22 +179,16 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
     }
 
     private async Task<CsobPaymentRecoveryCycleResult> RunWorkerAsync(
-        ICsobGatewayClient gateway,
+        SequencedStatusGateway gateway,
         DateTimeOffset now)
     {
         using var scope = _factory.Services.CreateScope();
         var services = scope.ServiceProvider;
         var settlement = new RejectingSettlementService();
-        var reconciliation = new CsobPaymentReconciliationService(
-            gateway,
-            services.GetRequiredService<IPaymentRepository>(),
-            services.GetRequiredService<IPaymentInitiationRepository>(),
-            services.GetRequiredService<ICsobVerifiedReturnEvidenceReader>(),
-            services.GetRequiredService<ICsobExpiryCorrectionGuard>(),
-            settlement,
-            services.GetRequiredService<IApplicationTransaction>(),
-            new FixedTimeProvider(now),
-            services.GetRequiredService<IAuditTrail>());
+        var clock = new FixedTimeProvider(now);
+        using var http = new HttpClient(gateway, disposeHandler: false) { BaseAddress = gateway.Keys.Configuration.ApiBaseUri };
+        var reconciliation = CsobReconciliationTestSetup.CreateReconciliation(
+            services, gateway.Keys.Client(http, clock), clock, settlement: settlement);
         var processor = new CsobPaymentRecoveryProcessor(
             services.GetRequiredService<ICsobPaymentRecoveryRepository>(),
             reconciliation,
@@ -397,14 +391,9 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
             MaximumAttempts: 14,
             BatchSize: 20);
 
-    private sealed class SequencedStatusGateway : ICsobGatewayClient
+    private sealed class SequencedStatusGateway(bool blockFirstCall = false) : HttpMessageHandler
     {
-        private readonly bool _blockFirstCall;
-
-        public SequencedStatusGateway(bool blockFirstCall = false)
-        {
-            _blockFirstCall = blockFirstCall;
-        }
+        public TestCsobKeys Keys { get; } = new();
 
         public TaskCompletionSource FirstCallStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -414,58 +403,43 @@ public sealed class CsobExpiryReconciliationRacePersistenceTests :
 
         public int StatusCalls { get; private set; }
 
-        public async Task<CsobPaymentStatusResult> GetStatusAsync(
-            string payId,
-            CancellationToken cancellationToken = default)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var parts = request.RequestUri!.AbsolutePath.Split('/');
+            Assert.Equal("status", parts[4]);
             StatusCalls++;
-            if (_blockFirstCall && StatusCalls == 1)
+            if (blockFirstCall && StatusCalls == 1)
             {
                 FirstCallStarted.TrySetResult();
                 await ReleaseFirstCall.Task.WaitAsync(cancellationToken);
             }
 
-            return new CsobPaymentStatusResult(
-                payId,
-                ResultCode: 0,
-                ResultMessage: "OK",
-                PaymentStatus: 6,
-                AuthCode: null,
-                StatusDetail: null);
+            return Keys.Status(Uri.UnescapeDataString(parts[6]), parts[7], 0, 6);
         }
 
-        public Task<CsobEchoResult> EchoAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Keys.Dispose();
+            }
 
-        public Task<CsobEchoResult> EchoPostAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobPaymentInitResult> InitializeAsync(
-            CsobPaymentInit payment,
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobPaymentReverseResult> ReverseAsync(
-            string payId,
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CsobPaymentRefundResult> RefundAsync(
-            string payId,
-            long? amountMinorUnits = null,
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            base.Dispose(disposing);
+        }
     }
 
-    private sealed class RejectingSettlementService : IPaymentSettlementService
+    private sealed class RejectingSettlementService : ICsobClaimedPaymentSettlement
     {
         public int CallCount { get; private set; }
 
-        public Task<bool> CompleteAsync(
+        public Task<bool?> CompleteAsync(
             VerifiedPaymentConfirmation confirmation,
-            CancellationToken cancellationToken = default)
+            CsobPaymentRecoveryClaim claim,
+            CsobVerifiedStatusObservation observation,
+            ICsobPaymentMutationFence fence,
+            TimeProvider clock,
+            CancellationToken cancellationToken)
         {
             CallCount++;
             throw new InvalidOperationException(

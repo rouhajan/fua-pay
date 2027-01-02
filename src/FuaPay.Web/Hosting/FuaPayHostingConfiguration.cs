@@ -191,12 +191,12 @@ public sealed record FuaPayHostingConfiguration(
             allowedHosts.Length == 0 ||
             allowedHosts.Any(
                 host =>
-                    host is "*" or "+"))
+                    host is "*" or "+" or "0.0.0.0" or "[::]"))
         {
             throw new InvalidOperationException(
                 "Produkční AllowedHosts musí obsahovat konkrétní " +
                 "veřejný hostname a nesmí používat globální " +
-                "zástupnou hodnotu '*' ani '+'.");
+                "zástupnou hodnotu '*', '+', '0.0.0.0' ani '[::]'.");
         }
     }
 }

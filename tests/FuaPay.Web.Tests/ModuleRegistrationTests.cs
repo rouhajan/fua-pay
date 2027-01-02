@@ -489,6 +489,15 @@ public sealed class ModuleRegistrationTests
         Assert.Contains(
             services,
             descriptor =>
+                descriptor.ServiceType == typeof(ICsobVerifiedRefundClient));
+        Assert.Contains(
+            services,
+            descriptor =>
+                descriptor.ServiceType == typeof(ICsobRefundExecution) &&
+                descriptor.ImplementationType == typeof(CsobRefundExecution));
+        Assert.Contains(
+            services,
+            descriptor =>
                 descriptor.ServiceType == typeof(ICsobGatewaySignature));
         Assert.Contains(
             services,

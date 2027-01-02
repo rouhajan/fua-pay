@@ -38,6 +38,42 @@ internal sealed class CsobPaymentRecoveryEntity
 
     public string? LastError { get; set; }
 
+    public short? PaidEvidenceVersion { get; set; }
+
+    public string? PaidEvidenceProviderReference { get; set; }
+
+    public long? PaidEvidenceOrderNumber { get; set; }
+
+    public Guid? PaidEvidenceInitiationCorrelationId { get; set; }
+
+    public int? PaidEvidencePurpose { get; set; }
+
+    public long? PaidEvidenceAmountMinorUnits { get; set; }
+
+    public int? PaidEvidenceResultCode { get; set; }
+
+    public int? PaidEvidencePaymentStatus { get; set; }
+
+    public string? PaidEvidenceResponseDttm { get; set; }
+
+    public DateTimeOffset? PaidEvidenceRequestStartedAt { get; set; }
+
+    public DateTimeOffset? PaidEvidenceResponseReceivedAt { get; set; }
+
+    public DateTimeOffset? PaidEvidenceVerifiedAt { get; set; }
+
+    public string? PaidEvidenceGatewayIdentity { get; set; }
+
+    public string? PaidEvidenceGatewayKeyFingerprint { get; set; }
+
+    public int? PaidEvidenceConflictReason { get; set; }
+
+    public DateTimeOffset? PaidEvidenceConflictObservedAt { get; set; }
+
+    public int? PaidEvidenceConflictResultCode { get; set; }
+
+    public int? PaidEvidenceConflictPaymentStatus { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

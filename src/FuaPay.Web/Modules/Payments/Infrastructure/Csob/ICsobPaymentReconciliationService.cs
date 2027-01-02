@@ -5,8 +5,7 @@ namespace FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 public interface ICsobPaymentReconciliationService
 {
     Task<CsobPaymentReconciliationResult> ReconcileAsync(
-        Guid paymentId,
-        string payId,
+        CsobPaymentRecoveryClaim claim,
         CancellationToken cancellationToken = default);
 }
 

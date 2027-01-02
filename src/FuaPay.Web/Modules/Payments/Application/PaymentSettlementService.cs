@@ -12,12 +12,14 @@ using FuaPay.Web.Modules.FinancialDocuments.Domain;
 using FuaPay.Web.Modules.Jobs.Application;
 using FuaPay.Web.Modules.Jobs.Domain;
 using FuaPay.Web.Modules.Payments.Domain;
+using FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 using FuaPay.Web.Modules.ServiceUnits.Application;
 
 namespace FuaPay.Web.Modules.Payments.Application;
 
 public sealed class PaymentSettlementService :
-    IPaymentSettlementService
+    IPaymentSettlementService,
+    ICsobClaimedPaymentSettlement
 {
     private readonly IPaymentRepository _repository;
     private readonly IPaymentInitiationRepository _initiationRepository;
@@ -82,6 +84,10 @@ public sealed class PaymentSettlementService :
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(confirmation);
+        if (confirmation.Provider == PaymentProvider.Csob)
+        {
+            throw new InvalidOperationException("CSOB settlement requires verified status evidence and a live recovery claim.");
+        }
 
         try
         {
@@ -118,9 +124,72 @@ public sealed class PaymentSettlementService :
         }
     }
 
+
+    async Task<bool?> ICsobClaimedPaymentSettlement.CompleteAsync(
+        VerifiedPaymentConfirmation confirmation,
+        CsobPaymentRecoveryClaim claim,
+        CsobVerifiedStatusObservation observation,
+        ICsobPaymentMutationFence fence,
+        TimeProvider clock,
+        CancellationToken cancellationToken)
+    {
+        if (confirmation.Provider != PaymentProvider.Csob || observation.GetPaidEvidence() is null ||
+            !string.Equals(confirmation.ProviderReference, claim.ProviderReference, StringComparison.Ordinal) ||
+            !string.Equals(confirmation.ProviderReference, observation.ProviderReference, StringComparison.Ordinal))
+        {
+            throw new PaymentConfirmationMismatchException(claim.PaymentId);
+        }
+
+        using var transactionBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        transactionBudget.CancelAfter(CsobLockedClaim.MaximumDecisionAge);
+        try
+        {
+            return await _transaction.ExecuteWithCommitReadbackAsync<bool?>(
+                async ct =>
+                {
+                    var locked = await fence.LockAsync(claim, observation, clock, ct);
+                    if (locked is null)
+                    {
+                        return null;
+                    }
+
+                    transactionBudget.CancelAfter(locked.Remaining());
+                    var changed = await CompleteInsideTransactionAsync(
+                        confirmation,
+                        ct,
+                        claim.PaymentId,
+                        locked);
+                    locked.RequireCurrent();
+                    ct.ThrowIfCancellationRequested();
+                    return changed;
+                },
+                transactionBudget.Token);
+        }
+        catch (Exception exception) when (IsConcurrentCompletion(exception))
+        {
+            // This is rollback of a known write/CAS exception, not a failed
+            // commit acknowledgement. The owner already released its locks.
+            var persisted = await _repository.FindByIdAsync(claim.PaymentId, cancellationToken);
+            if (persisted is null)
+            {
+                throw;
+            }
+
+            EnsureConfirmationMatches(persisted, confirmation);
+            if (persisted.Status != PaymentStatus.Succeeded)
+            {
+                throw;
+            }
+
+            return false;
+        }
+    }
+
     private async Task<bool> CompleteInsideTransactionAsync(
         VerifiedPaymentConfirmation confirmation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? claimedPaymentId = null,
+        CsobLockedClaim? locked = null)
     {
         var payment =
             await _repository.FindByProviderReferenceAsync(
@@ -132,7 +201,12 @@ public sealed class PaymentSettlementService :
                 confirmation.ProviderReference);
 
         EnsureConfirmationMatches(payment, confirmation);
+        if (claimedPaymentId.HasValue && claimedPaymentId.Value != payment.Id)
+        {
+            throw new PaymentConfirmationMismatchException(claimedPaymentId.Value);
+        }
 
+        locked?.RequireCurrent();
         if (payment.Status == PaymentStatus.Succeeded)
         {
             return false;
@@ -164,6 +238,7 @@ public sealed class PaymentSettlementService :
                 cancellationToken);
         }
 
+        locked?.RequireCurrent();
         var documentInput = await CollectDocumentInputAsync(
             payment,
             movement,
@@ -415,7 +490,10 @@ public sealed class PaymentSettlementService :
             $"{payment.Provider} byla úspěšně vypořádána.",
             occurredAt));
 
-        _notificationOutbox.Stage(NotificationMessage.Create(
+        // For a newly settled CSOB payment the outbox identity is the
+        // operation identity, so an uncertain commit can be read back exactly.
+        _notificationOutbox.Stage(new NotificationMessage(
+            payment.Provider == PaymentProvider.Csob ? payment.Id : Guid.NewGuid(),
             payment.CustomerUserId,
             "payment.succeeded",
             payment.PurposeType == PaymentPurposeType.CreditTopUp

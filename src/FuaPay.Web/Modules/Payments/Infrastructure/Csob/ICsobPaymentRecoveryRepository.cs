@@ -1,3 +1,5 @@
+using FuaPay.Web.Modules.Payments.Domain;
+
 namespace FuaPay.Web.Modules.Payments.Infrastructure.Csob;
 
 public interface ICsobPaymentRecoveryRepository
@@ -43,6 +45,18 @@ public interface ICsobPaymentRecoveryRepository
         int? resultCode,
         string? error,
         CancellationToken cancellationToken = default);
+
+    async Task<PaymentReconciliationState?> RescheduleClaimAsync(
+        CsobPaymentRecoveryClaim claim,
+        DateTimeOffset attemptedAt,
+        DateTimeOffset nextAttemptAt,
+        int? gatewayPaymentStatus,
+        int? resultCode,
+        string? error,
+        CancellationToken cancellationToken = default) =>
+        await RescheduleAsync(claim, attemptedAt, nextAttemptAt, gatewayPaymentStatus, resultCode, error, cancellationToken)
+            ? PaymentReconciliationState.Scheduled
+            : null;
 
     Task<bool> MarkRequiresAttentionAsync(
         CsobPaymentRecoveryClaim claim,
@@ -101,11 +115,16 @@ public sealed record CsobPaymentRecoveryClaim(
     string ProviderReference,
     int AttemptCount,
     Guid LeaseToken,
-    DateTimeOffset? VerifiedExpiryObservedAt = null);
+    DateTimeOffset? VerifiedExpiryObservedAt = null,
+    long Version = 0)
+{
+    internal TimeProvider? DecisionClock { get; init; }
+}
 
 public enum CsobPaymentRecoveryCompletion
 {
     ClaimLost = 0,
     Completed = 1,
-    RescheduledForNewEvidence = 2
+    RescheduledForNewEvidence = 2,
+    RequiresAttention = 3
 }

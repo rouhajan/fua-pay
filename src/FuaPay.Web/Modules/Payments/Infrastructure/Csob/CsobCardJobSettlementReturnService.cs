@@ -54,6 +54,7 @@ public sealed class CsobCardJobSettlementReturnService :
     private readonly IApplicationTransaction _transaction;
     private readonly IAuditTrail _auditTrail;
     private readonly ICsobGatewayClient _gatewayClient;
+    private readonly ICsobRefundExecution _refundExecution;
     private readonly TimeProvider _timeProvider;
 
     public CsobCardJobSettlementReturnService(
@@ -70,6 +71,7 @@ public sealed class CsobCardJobSettlementReturnService :
         IApplicationTransaction transaction,
         IAuditTrail auditTrail,
         ICsobGatewayClient gatewayClient,
+        ICsobRefundExecution refundExecution,
         TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(jobRepository);
@@ -85,6 +87,7 @@ public sealed class CsobCardJobSettlementReturnService :
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(auditTrail);
         ArgumentNullException.ThrowIfNull(gatewayClient);
+        ArgumentNullException.ThrowIfNull(refundExecution);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
         _jobRepository = jobRepository;
@@ -100,6 +103,7 @@ public sealed class CsobCardJobSettlementReturnService :
         _transaction = transaction;
         _auditTrail = auditTrail;
         _gatewayClient = gatewayClient;
+        _refundExecution = refundExecution;
         _timeProvider = timeProvider;
     }
 
@@ -228,6 +232,21 @@ public sealed class CsobCardJobSettlementReturnService :
                 cancellationToken)
             ?? throw new CreditAccountNotFoundException(
                 payment.CustomerUserId);
+
+        // The locked account contains the immutable original ledger movements.
+        // Unrelated available funds cannot establish this payment's provenance.
+        var originalCredit = account.Movements.SingleOrDefault(
+            movement => movement.OperationId == payment.Id);
+        if (
+            account.OwnerId != payment.CustomerUserId ||
+            originalCredit is null ||
+            originalCredit.Type != CreditMovementType.Credit ||
+            originalCredit.Amount != payment.Amount)
+        {
+            throw TopUpNotAllowed(
+                payment.Id,
+                "the original credit movement is missing or does not match the payment");
+        }
 
         var candidate = new SettlementReturn(
             Guid.NewGuid(),
@@ -1017,7 +1036,10 @@ public sealed class CsobCardJobSettlementReturnService :
     {
         try
         {
-            var response = await _gatewayClient.RefundAsync(
+            var response = await _refundExecution.ExecuteAsync(
+                preparation.ProviderAttemptId,
+                preparation.SettlementReturnId,
+                operationId,
                 preparation.ProviderReference,
                 preparation.RefundAmountMinorUnits,
                 cancellationToken);

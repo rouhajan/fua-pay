@@ -24,5 +24,37 @@ internal sealed class SettlementReturnProviderAttemptEntity
 
     public DateTimeOffset? FinishedAt { get; set; }
 
+    public short? RefundEvidenceVersion { get; set; }
+
+    public Guid? RefundEvidenceRequestId { get; set; }
+
+    public Guid? RefundEvidenceOriginalPaymentId { get; set; }
+
+    public Guid? RefundEvidenceAdministratorUserId { get; set; }
+
+    public long? RefundEvidenceAmountMinorUnits { get; set; }
+
+    public bool? RefundEvidenceIsPartial { get; set; }
+
+    public string? RefundEvidenceProviderReference { get; set; }
+
+    public int? RefundEvidenceResultCode { get; set; }
+
+    public int? RefundEvidencePaymentStatus { get; set; }
+
+    public string? RefundEvidenceRequestDttm { get; set; }
+
+    public string? RefundEvidenceResponseDttm { get; set; }
+
+    public DateTimeOffset? RefundEvidenceRequestStartedAt { get; set; }
+
+    public DateTimeOffset? RefundEvidenceResponseReceivedAt { get; set; }
+
+    public DateTimeOffset? RefundEvidenceVerifiedAt { get; set; }
+
+    public string? RefundEvidenceGatewayIdentity { get; set; }
+
+    public string? RefundEvidenceGatewayKeyFingerprint { get; set; }
+
     public long Version { get; set; }
 }

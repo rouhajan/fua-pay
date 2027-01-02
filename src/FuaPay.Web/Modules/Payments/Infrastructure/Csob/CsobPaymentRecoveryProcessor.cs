@@ -132,13 +132,13 @@ public sealed class CsobPaymentRecoveryProcessor
         CsobPaymentRecoveryClaim claim,
         CancellationToken cancellationToken)
     {
+        claim = claim with { DecisionClock = _timeProvider };
         var attemptedAt = _timeProvider.GetUtcNow();
 
         try
         {
             var result = await _reconciliationService.ReconcileAsync(
-                claim.PaymentId,
-                claim.ProviderReference,
+                claim,
                 cancellationToken);
 
             if (result.PaymentStatus == PaymentStatus.Pending)
@@ -165,8 +165,13 @@ public sealed class CsobPaymentRecoveryProcessor
                     CsobPaymentRecoveryDisposition.Completed,
                 CsobPaymentRecoveryCompletion.RescheduledForNewEvidence =>
                     CsobPaymentRecoveryDisposition.Rescheduled,
+                CsobPaymentRecoveryCompletion.RequiresAttention => CsobPaymentRecoveryDisposition.RequiresAttention,
                 _ => CsobPaymentRecoveryDisposition.ClaimLost
             };
+        }
+        catch (CsobRecoveryClaimExpiredException)
+        {
+            return CsobPaymentRecoveryDisposition.ClaimLost;
         }
         catch (CsobPaymentRequiresAttentionException exception)
         {
@@ -285,26 +290,32 @@ public sealed class CsobPaymentRecoveryProcessor
 
         var nextAttemptAt =
             attemptedAt + _configuration.CalculateBackoff(nextAttemptNumber);
-        var transitioned = await TransitionWithAuditAsync(
-            ct => _repository.RescheduleAsync(
-                claim,
-                attemptedAt,
-                nextAttemptAt,
-                gatewayPaymentStatus,
-                resultCode,
-                error,
-                ct),
-            CreateAuditEntry(
-                claim.PaymentId,
-                "payment.reconciliation.retry-scheduled",
-                $"Další reconciliation platby {claim.PaymentId} byla " +
-                $"naplánována na {nextAttemptAt:O}.",
-                attemptedAt),
-            cancellationToken);
+        return await _transaction.ExecuteAsync(
+            async ct =>
+            {
+                var state = await _repository.RescheduleClaimAsync(
+                    claim, attemptedAt, nextAttemptAt, gatewayPaymentStatus, resultCode, error, ct);
+                if (state is null)
+                {
+                    return CsobPaymentRecoveryDisposition.ClaimLost;
+                }
 
-        return transitioned
-            ? CsobPaymentRecoveryDisposition.Rescheduled
-            : CsobPaymentRecoveryDisposition.ClaimLost;
+                var attention = state == PaymentReconciliationState.RequiresAttention;
+                await _auditTrail.WriteAsync(
+                    CreateAuditEntry(
+                        claim.PaymentId,
+                        attention ? "payment.reconciliation.requires-attention" : "payment.reconciliation.retry-scheduled",
+                        attention
+                            ? "Paid evidence conflict requires manual review."
+                            : $"Další reconciliation platby {claim.PaymentId} byla naplánována na {nextAttemptAt:O}.",
+                        attemptedAt),
+                    ct);
+
+                return attention
+                    ? CsobPaymentRecoveryDisposition.RequiresAttention
+                    : CsobPaymentRecoveryDisposition.Rescheduled;
+            },
+            cancellationToken);
     }
 
     private Task<bool> RequireAttentionAsync(
@@ -390,10 +401,17 @@ public sealed class CsobPaymentRecoveryProcessor
                     await _auditTrail.WriteAsync(
                         CreateAuditEntry(
                             claim.PaymentId,
-                            rescheduled
-                                ? "payment.reconciliation.evidence-recheck-scheduled"
-                                : "payment.reconciliation.completed",
-                            rescheduled
+                            completion switch
+                            {
+                                CsobPaymentRecoveryCompletion.RequiresAttention =>
+                                    "payment.reconciliation.requires-attention",
+                                CsobPaymentRecoveryCompletion.RescheduledForNewEvidence =>
+                                    "payment.reconciliation.evidence-recheck-scheduled",
+                                _ => "payment.reconciliation.completed"
+                            },
+                            completion == CsobPaymentRecoveryCompletion.RequiresAttention
+                                ? "Paid evidence conflict requires manual review."
+                                : rescheduled
                                 ? $"Nová ověřená expiry evidence pro platbu " +
                                   $"{claim.PaymentId} vyžaduje další serverové " +
                                   "ověření ČSOB."

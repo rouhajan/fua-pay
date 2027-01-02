@@ -70,6 +70,11 @@ public sealed class CsobGatewaySignature :
         }
     }
 
+    // This is the already imported verification key used by Verify, even if the
+    // file at the configured path has since been replaced.
+    internal string GetVerificationKeyFingerprint() =>
+        Convert.ToHexStringLower(SHA256.HashData(_gatewayPublicKey.ExportSubjectPublicKeyInfo()));
+
     public void Dispose()
     {
         _merchantPrivateKey.Dispose();

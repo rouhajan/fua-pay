@@ -2,6 +2,8 @@ using FuaPay.Web.BuildingBlocks.Application;
 using FuaPay.Web.BuildingBlocks.Auditing;
 using FuaPay.Web.Modules.Payments.Domain;
 
+using Microsoft.Extensions.Hosting;
+
 namespace FuaPay.Web.Modules.Payments.Application;
 
 public sealed class PaymentInitiationService
@@ -17,6 +19,7 @@ public sealed class PaymentInitiationService
     private readonly IApplicationTransaction _transaction;
     private readonly TimeProvider _timeProvider;
     private readonly IAuditTrail _auditTrail;
+    private readonly CancellationToken _applicationStopping;
 
     public PaymentInitiationService(
         IPaymentRepository paymentRepository,
@@ -24,7 +27,8 @@ public sealed class PaymentInitiationService
         IPaymentProviderInitiator providerInitiator,
         IApplicationTransaction transaction,
         TimeProvider timeProvider,
-        IAuditTrail auditTrail)
+        IAuditTrail auditTrail,
+        IHostApplicationLifetime? applicationLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(paymentRepository);
         ArgumentNullException.ThrowIfNull(initiationRepository);
@@ -39,6 +43,8 @@ public sealed class PaymentInitiationService
         _transaction = transaction;
         _timeProvider = timeProvider;
         _auditTrail = auditTrail;
+        _applicationStopping = applicationLifetime?.ApplicationStopping
+            ?? CancellationToken.None;
     }
 
     public async Task<PaymentInitializationOutcome> InitializeIfPreparedAsync(
@@ -100,6 +106,12 @@ public sealed class PaymentInitiationService
                 CompletedByCurrentRequest: false);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        if (payment.Provider == PaymentProvider.Csob)
+        {
+            _applicationStopping.ThrowIfCancellationRequested();
+        }
+
         var startedAt = _timeProvider.GetUtcNow();
         initiation.Begin(startedAt);
         StageAudit(
@@ -135,9 +147,16 @@ public sealed class PaymentInitiationService
 
         try
         {
+            // The durable claim owns a single initialization attempt. A client
+            // disconnect cannot cancel its response before we can persist it.
+            // CSOB retains its configured HTTP timeout and host shutdown token.
+            var providerCancellationToken = payment.Provider == PaymentProvider.Csob
+                ? _applicationStopping
+                : cancellationToken;
+            providerCancellationToken.ThrowIfCancellationRequested();
             providerResult = await _providerInitiator.InitializeAsync(
                 request,
-                cancellationToken);
+                providerCancellationToken);
         }
         catch (PaymentProviderInitializationUncertainException exception)
         {
@@ -186,6 +205,9 @@ public sealed class PaymentInitiationService
             providerResult,
             CancellationToken.None);
 
+        // The candidate is already durable. If the client has gone away,
+        // reconciliation owns subsequent verification; no repeat init is allowed.
+        cancellationToken.ThrowIfCancellationRequested();
         await _providerInitiator.VerifyAsync(
             providerResult,
             cancellationToken);

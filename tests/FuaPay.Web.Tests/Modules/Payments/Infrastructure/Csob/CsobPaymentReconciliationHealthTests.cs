@@ -217,8 +217,7 @@ public sealed class CsobPaymentReconciliationHealthTests
         ICsobPaymentReconciliationService
     {
         public Task<CsobPaymentReconciliationResult> ReconcileAsync(
-            Guid paymentId,
-            string payId,
+            CsobPaymentRecoveryClaim claim,
             CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException(
                 "Idle cycle must not contact the gateway.");
